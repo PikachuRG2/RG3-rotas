@@ -19,11 +19,14 @@ function env(key: string): string | undefined {
   return (import.meta.env as Record<string, string | undefined>)[key];
 }
 
+// Chave do MapTiler embutida no build. É uma chave de navegador (fica visível no
+// site), então restrinja por site no painel do MapTiler. A variável
+// VITE_MAPTILER_KEY, quando definida, tem prioridade sobre esta.
+const MAPTILER_KEY = "I3BQqKxS0KkTSg7tfLSk";
+
 /** Chave do MapTiler (mapa e busca de endereço). */
 export function maptilerKey(): string {
-  const key = env("VITE_MAPTILER_KEY");
-  if (!key) throw new Error("Chave do MapTiler não configurada (VITE_MAPTILER_KEY).");
-  return key;
+  return env("VITE_MAPTILER_KEY") || MAPTILER_KEY;
 }
 
 /** URL dos tiles raster do mapa, para o Leaflet. */

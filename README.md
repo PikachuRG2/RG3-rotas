@@ -22,17 +22,20 @@ npm run dev
 
 ### Variáveis de ambiente
 
-- `VITE_MAPTILER_KEY`: **sua** chave do MapTiler. Sem ela o mapa e a busca não carregam.
+- `VITE_MAPTILER_KEY`: **opcional**. A chave do MapTiler já vem embutida no
+  [código](src/lib/maps.ts) (é uma chave de navegador). Defina esta variável só para
+  substituí-la — por exemplo, ao usar outra conta/chave.
 
 Não há login nem banco de dados: as rotas gravadas e os clientes salvos ficam no próprio
 navegador (localStorage do aparelho), não em servidor.
 
 ## Publicar no GitHub Pages
 
-1. **Chave do MapTiler** — crie uma conta gratuita em [maptiler.com](https://www.maptiler.com/cloud/)
-   e copie a chave em *Account → API keys*. Não precisa de cartão de crédito.
-2. **Variável no GitHub** — em *Settings → Secrets and variables → Actions → Variables*, crie:
-   - `VITE_MAPTILER_KEY` = a chave criada acima.
+1. **Chave do MapTiler** — já vem embutida no app, então não precisa fazer nada.
+   Para usar a sua própria chave, crie uma conta gratuita em
+   [maptiler.com](https://www.maptiler.com/cloud/) e defina a variável do passo 2.
+2. **Variável no GitHub (opcional)** — em *Settings → Secrets and variables → Actions → Variables*:
+   - `VITE_MAPTILER_KEY` = sua chave (substitui a embutida no código).
    - (Opcional) `BASE_PATH` = `/` se o repositório for `<usuario>.github.io` ou usar domínio próprio.
      Em site de projeto (`<usuario>.github.io/<repo>/`) não precisa: o pipeline usa `/<repo>/` sozinho.
 3. **Ativar o Pages** — em *Settings → Pages → Build and deployment → Source*, escolha **GitHub Actions**.
