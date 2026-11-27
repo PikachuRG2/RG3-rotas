@@ -1,27 +1,60 @@
-# RG2 Rotas — PWA para Motoboy
+# Rg2rotas
 
-## Arquivos
-- `index.html`: interface e mapa
-- `manifest.webmanifest`: configuração instalável
-- `sw.js`: cache básico da interface
-- `icons/`: ícones do app
+sou um moto boy e preciso de um mapa inteligente que salva as rotas das entregas e que eu possa botar os endereços e que busque na api do google e devolva o resultado e quando eu for fazer a rota salve a rota e reescreva em cima do mapa so onde eu passei para essa rota seja 100% precis nas ruas
 
-## Recursos
-- Importa JSON/GeoJSON; pontos viram destinos e linhas são desenhadas no mapa.
-- Aceita coordenadas, endereços e alguns links completos do Google Maps.
-- GPS atual e distância em linha reta até o próximo destino.
-- Cálculo de rota pelas ruas via OSRM, com estimativa de distância/duração e uma instrução inicial resumida.
-- Abre o destino no Google Maps para navegação curva a curva e voz.
-- Salva rotas localmente no navegador, reabre e exclui rotas, e exporta a rota como GeoJSON.
-- PWA: manifesto, instalação quando suportada e cache básico da interface.
+**Live app**: https://rg2rotas.lovable.app
 
-## Publicar
-Envie todos os arquivos e a pasta `icons` para a raiz do mesmo projeto no GitHub Pages ou Vercel. A hospedagem precisa ser HTTPS para GPS, PWA e service worker.
+## Como o app funciona hoje
 
-## Limitações importantes
-- Rotas salvas ficam no armazenamento local daquele navegador/aparelho; não sincronizam entre dispositivos.
-- Cache offline guarda apenas parte da interface. Mapa, tiles, geocodificação e cálculo de rotas precisam de internet.
-- O OSRM público é um serviço de demonstração sem SLA/garantia de uso ilimitado. Para produção, use um provedor de roteamento com condições adequadas.
-- A rota usa perfil rodoviário genérico, não especificamente motocicleta. A instrução de manobra no site é resumida; para voz e curva a curva, abra o Google Maps.
-- Links curtos do Google Maps podem não expor coordenadas. Cole coordenadas ou link completo quando necessário.
-- Não use o celular enquanto pilota.
+O app é um **SPA estático**: todo o código roda no navegador e pode ser hospedado em qualquer
+host de arquivos estáticos, como o **GitHub Pages**. Não existe servidor no runtime — as chamadas
+ao Google Maps (busca de endereços, rotas, alinhamento às ruas e geocodificação) acontecem
+direto do navegador com uma **chave do Google Maps do próprio dono do app**.
+
+## Rodar localmente
+
+Precisa de Node.js. [Instale com nvm](https://github.com/nvm-sh/nvm#installing-and-updating).
+
+```sh
+npm i
+npm run dev
+```
+
+### Variáveis de ambiente
+
+- `VITE_SUPABASE_URL` / `VITE_SUPABASE_PUBLISHABLE_KEY`: login e banco (já preenchidas no `.env`).
+- `VITE_GOOGLE_MAPS_BROWSER_KEY`: **sua** chave do Google Maps. Sem ela o mapa e a busca não carregam.
+
+## Publicar no GitHub Pages
+
+1. **Chave do Google Maps** — no [Google Cloud Console](https://console.cloud.google.com/):
+   - Ative as APIs: **Maps JavaScript API**, **Places API (New)**, **Routes API**, **Roads API** e **Geocoding API**.
+   - Crie uma chave de API e, em *Restrições de aplicativo*, escolha **Sites** e adicione
+     `https://SEU-USUARIO.github.io/*`.
+2. **Variável no GitHub** — em *Settings → Secrets and variables → Actions → Variables*, crie:
+   - `VITE_GOOGLE_MAPS_BROWSER_KEY` = a chave criada acima.
+   - (Opcional) `BASE_PATH` = `/` se o repositório for `<usuario>.github.io` ou usar domínio próprio.
+     Em site de projeto (`<usuario>.github.io/<repo>/`) não precisa: o pipeline usa `/<repo>/` sozinho.
+3. **Ativar o Pages** — em *Settings → Pages → Build and deployment → Source*, escolha **GitHub Actions**.
+4. Faça push para a branch `main`. O workflow
+   [.github/workflows/deploy.yml](.github/workflows/deploy.yml) compila o SPA e publica em
+   `https://SEU-USUARIO.github.io/<repo>/`.
+
+O pipeline roda `npm run build` e depois [scripts/prepare-pages.mjs](scripts/prepare-pages.mjs),
+que gera o `index.html`, o `404.html` e o `.nojekyll` antes de publicar.
+
+## Testes e build
+
+```sh
+npm test          # testes
+npm run build     # build estático
+npm run pages:prepare   # normaliza o build para o Pages (gera ./pages-dist)
+```
+
+This project was built with [Lovable](https://lovable.dev).
+
+Continue developing this project in the [Lovable editor](https://lovable.dev/projects/b2a398c9-f76f-4eae-a963-cd4b787be205).
+
+- **Ship faster**: describe what you want to build and Lovable handles the code.
+- **Stay in sync**: every change made in Lovable is committed straight to this repository.
+- **Full ownership**: this code is yours. Push to `main` on GitHub and your changes sync back into Lovable, ready for your next prompt.

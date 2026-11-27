@@ -1,0 +1,34 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1791881720935,
+      "tag": "0000_create_routes",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1792620286155,
+      "tag": "0001_create_clients",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1792787936193,
+      "tag": "0002_admin_shared_clients",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1793581126787,
+      "tag": "0003_clients_read_approved_riders",
+      "breakpoints": true
+    }
+  ]
+}
