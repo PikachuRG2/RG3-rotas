@@ -1,7 +1,6 @@
-/// <reference types="@types/google.maps" />
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { searchPlaces, planRoute, snapPath, reverseGeocode, resolveMapsLink, mapsApiKey } from "@/lib/maps";
+import { maptilerKey, maptilerTiles, searchPlaces, planRoute, snapPath, reverseGeocode, resolveMapsLink } from "@/lib/maps";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { InstallPrompt } from "@/components/InstallPrompt";
@@ -25,6 +24,69 @@ const ROUTES_KEY = "rotamoto-routes";
 const CLIENTS_KEY = "rotamoto-clients";
 const COLORS = { plan: "#7aa7ff", live: "#ff8a3d", snapped: "#f5c518", stop: "#2fd07a" };
 
+// ---- Leaflet (carregado do CDN; sem dependência no build) ----
+type LeafletIcon = unknown;
+type LeafletClick = (event: { latlng: LatLng }) => void;
+interface LeafletTileLayer { addTo(map: LeafletMap): LeafletTileLayer; }
+interface LeafletMarker { addTo(map: LeafletMap): LeafletMarker; setLatLng(point: LatLng): void; setIcon(icon: LeafletIcon): void; remove(): void; }
+interface LeafletPolyline { addTo(map: LeafletMap): LeafletPolyline; setLatLngs(points: LatLng[]): void; remove(): void; }
+interface LeafletBounds { extend(point: LatLng): LeafletBounds; isValid(): boolean; }
+interface LeafletMap {
+  panTo(center: LatLng): void;
+  setZoom(zoom: number): void;
+  fitBounds(bounds: LeafletBounds, options?: { padding?: [number, number] }): void;
+  on(event: "click", handler: LeafletClick): void;
+  off(event: "click", handler: LeafletClick): void;
+}
+interface LeafletStatic {
+  map(element: HTMLElement, options?: Record<string, unknown>): LeafletMap;
+  tileLayer(url: string, options?: Record<string, unknown>): LeafletTileLayer;
+  marker(point: LatLng, options?: { icon?: LeafletIcon; title?: string; zIndexOffset?: number }): LeafletMarker;
+  divIcon(options: { className?: string; html?: string; iconSize?: [number, number]; iconAnchor?: [number, number] }): LeafletIcon;
+  polyline(points: LatLng[], options?: Record<string, unknown>): LeafletPolyline;
+  latLngBounds(points: LatLng[]): LeafletBounds;
+}
+
+const LEAFLET_CSS = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.css";
+const LEAFLET_JS = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.js";
+
+// Carrega o Leaflet UMA vez (CSS + JS) e devolve o namespace global.
+function loadLeaflet(): Promise<LeafletStatic> {
+  const holder = window as unknown as { L?: LeafletStatic; __leaflet?: Promise<LeafletStatic> };
+  if (holder.L) return Promise.resolve(holder.L);
+  if (holder.__leaflet) return holder.__leaflet;
+  const promise = new Promise<LeafletStatic>((resolve, reject) => {
+    if (!document.querySelector("link[data-leaflet]")) {
+      const link = document.createElement("link");
+      link.rel = "stylesheet";
+      link.href = LEAFLET_CSS;
+      link.dataset["leaflet"] = "true";
+      document.head.appendChild(link);
+    }
+    const script = document.createElement("script");
+    script.src = LEAFLET_JS;
+    script.async = true;
+    script.onload = () => {
+      const leaflet = (window as unknown as { L?: LeafletStatic }).L;
+      if (leaflet) resolve(leaflet);
+      else reject(new Error("Mapa não carregou."));
+    };
+    script.onerror = () => reject(new Error("Falha ao carregar o mapa."));
+    document.head.appendChild(script);
+  });
+  holder.__leaflet = promise;
+  return promise;
+}
+
+function numberIcon(L: LeafletStatic, text: string): LeafletIcon {
+  return L.divIcon({
+    className: "",
+    html: `<span style="display:flex;width:26px;height:26px;align-items:center;justify-content:center;border-radius:9999px;background:${COLORS.stop};border:2px solid #111;color:#111;font-weight:700;font-size:13px">${text}</span>`,
+    iconSize: [26, 26],
+    iconAnchor: [13, 13],
+  });
+}
+
 // Sem login/back-end: rotas e clientes ficam salvos no próprio aparelho.
 function readStore<T>(key: string): T[] {
   try {
@@ -39,29 +101,6 @@ function writeStore<T>(key: string, items: T[]) {
 }
 const uid = () => crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 
-function loadMaps(): Promise<void> {
-  const w = window as unknown as Record<string, unknown>;
-  if (w["google"] && (w["google"] as { maps?: unknown }).maps) return Promise.resolve();
-  if (w["__mapsPromise"]) return w["__mapsPromise"] as Promise<void>;
-  const p = new Promise<void>((resolve, reject) => {
-    w["__initRotaMoto"] = () => resolve();
-    let key: string;
-    try {
-      key = mapsApiKey();
-    } catch (err) {
-      reject(err as Error);
-      return;
-    }
-    const s = document.createElement("script");
-    s.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(key)}&libraries=geometry&loading=async&callback=__initRotaMoto&language=pt-BR`;
-    s.async = true;
-    s.onerror = () => reject(new Error("Falha ao carregar o mapa"));
-    document.head.appendChild(s);
-  });
-  w["__mapsPromise"] = p;
-  return p;
-}
-
 function haversine(a: LatLng, b: LatLng) {
   const R = 6371000, toR = Math.PI / 180;
   const dLat = (b.lat - a.lat) * toR, dLng = (b.lng - a.lng) * toR;
@@ -73,12 +112,12 @@ const km = (m: number) => `${(m / 1000).toFixed(1)} km`;
 
 export function DeliveryMap() {
   const mapEl = useRef<HTMLDivElement>(null);
-  const map = useRef<google.maps.Map | null>(null);
-  const markers = useRef<google.maps.Marker[]>([]);
-  const meMarker = useRef<google.maps.Marker | null>(null);
-  const planLine = useRef<google.maps.Polyline | null>(null);
-  const liveLine = useRef<google.maps.Polyline | null>(null);
-  const snapLine = useRef<google.maps.Polyline | null>(null);
+  const map = useRef<LeafletMap | null>(null);
+  const markers = useRef<LeafletMarker[]>([]);
+  const meMarker = useRef<LeafletMarker | null>(null);
+  const planLine = useRef<LeafletPolyline | null>(null);
+  const liveLine = useRef<LeafletPolyline | null>(null);
+  const snapLine = useRef<LeafletPolyline | null>(null);
   const watchId = useRef<number | null>(null);
   const plannedPath = useRef<LatLng[]>([]);
   const remainingStops = useRef<Stop[]>([]);
@@ -89,6 +128,7 @@ export function DeliveryMap() {
   const [recalculating, setRecalculating] = useState(false);
   const [mapDestination, setMapDestination] = useState(false);
 
+  const [L, setL] = useState<LeafletStatic | null>(null);
   const [ready, setReady] = useState(false);
   const [me, setMe] = useState<LatLng | null>(null);
   const [query, setQuery] = useState("");
@@ -152,45 +192,37 @@ export function DeliveryMap() {
     if (watchId.current !== null) navigator.geolocation.clearWatch(watchId.current);
   }, []);
 
-  // Map init
+  // Map init (Leaflet + tiles do MapTiler)
   useEffect(() => {
     let cancelled = false;
-    loadMaps().then(() => {
+    let key: string;
+    try {
+      key = maptilerKey();
+    } catch (err) {
+      toast.error((err as Error).message);
+      return;
+    }
+    loadLeaflet().then((leaflet) => {
       if (cancelled || !mapEl.current) return;
-      map.current = new google.maps.Map(mapEl.current, {
-        center: { lat: -23.55, lng: -46.63 }, zoom: 14, clickableIcons: false,
-        disableDefaultUI: true, zoomControl: true, gestureHandling: "greedy",
-        styles: [
-          { elementType: "geometry", stylers: [{ color: "#1d2129" }] },
-          { elementType: "labels.text.fill", stylers: [{ color: "#9aa3b2" }] },
-          { elementType: "labels.text.stroke", stylers: [{ color: "#1d2129" }] },
-          { featureType: "road", elementType: "geometry", stylers: [{ color: "#3a404c" }] },
-          { featureType: "road.highway", elementType: "geometry", stylers: [{ color: "#59606e" }] },
-          { featureType: "water", stylers: [{ color: "#0f1a2a" }] },
-          { featureType: "poi", stylers: [{ visibility: "off" }] },
-          { featureType: "transit", stylers: [{ visibility: "off" }] },
-        ],
-      });
-      // Fundo do mapa: OpenStreetMap (ruas e endereços mais completos).
-      map.current.mapTypes.set("osm", new google.maps.ImageMapType({
-        getTileUrl: (c, z) => `https://tile.openstreetmap.org/${z}/${c.x}/${c.y}.png`,
-        tileSize: new google.maps.Size(256, 256), maxZoom: 19, name: "OpenStreetMap",
-      }));
-      map.current.setMapTypeId("osm");
-      const credit = document.createElement("div");
-      credit.textContent = "© OpenStreetMap contributors";
-      credit.style.cssText = "font-size:10px;padding:2px 6px;background:rgba(255,255,255,.8);color:#333";
-      map.current.controls[google.maps.ControlPosition.BOTTOM_RIGHT]?.push(credit);
+      const instance = leaflet.map(mapEl.current, { center: [-23.55, -46.63], zoom: 14, zoomControl: true });
+      leaflet.tileLayer(maptilerTiles(key), {
+        maxZoom: 19,
+        attribution:
+          '© <a href="https://www.maptiler.com/">MapTiler</a> © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+      }).addTo(instance);
+      map.current = instance;
+      setL(leaflet);
       setReady(true);
-    }).catch((e) => toast.error(e.message));
+    }).catch((e) => toast.error((e as Error).message));
     return () => { cancelled = true; };
   }, []);
 
   useEffect(() => {
-    if (!ready || !map.current) return;
-    const listener = map.current.addListener("click", (event: google.maps.MapMouseEvent) => {
-      if (recording || busy || !event.latLng) return;
-      const pos = event.latLng.toJSON();
+    if (!ready || !map.current || !L) return;
+    const instance = map.current;
+    const handleClick: LeafletClick = (event) => {
+      if (recording || busy) return;
+      const pos = { lat: event.latlng.lat, lng: event.latlng.lng };
       const id = `map-${pos.lat},${pos.lng}`;
       const destination: Stop = { ...pos, id, name: "Local selecionado", address: `${pos.lat.toFixed(6)}, ${pos.lng.toFixed(6)}` };
       setStops([destination]);
@@ -203,9 +235,10 @@ export function DeliveryMap() {
       void reverseGeocode(pos).then((address) => {
         setStops((current) => current.map((stop) => stop.id === id ? { ...stop, name: address.street || stop.name, address: address.address || stop.address } : stop));
       }).catch(() => { /* The selected coordinate remains usable without an address. */ });
-    });
-    return () => listener.remove();
-  }, [ready, recording, busy]);
+    };
+    instance.on("click", handleClick);
+    return () => instance.off("click", handleClick);
+  }, [ready, recording, busy, L]);
 
   // Locate me (one-shot) for search bias and centering
   useEffect(() => {
@@ -214,7 +247,7 @@ export function DeliveryMap() {
       (p) => {
         const pos = { lat: p.coords.latitude, lng: p.coords.longitude };
         setMe(pos);
-        map.current?.setCenter(pos);
+        map.current?.panTo(pos);
       },
       () => toast("Ative a localização para gravar seu trajeto."),
       { enableHighAccuracy: true, timeout: 10000 },
@@ -223,32 +256,42 @@ export function DeliveryMap() {
 
   // My position marker
   useEffect(() => {
-    if (!ready || !me || !map.current) return;
-    const icon: google.maps.Symbol = recording
-      ? { path: "M0,-14 L10,10 L0,4 L-10,10 Z", scale: 1.6, fillColor: "#4ea1ff", fillOpacity: 1, strokeColor: "#fff", strokeWeight: 2.5, rotation: heading, anchor: new google.maps.Point(0, 0) }
-      : { path: google.maps.SymbolPath.CIRCLE, scale: 8, fillColor: "#4ea1ff", fillOpacity: 1, strokeColor: "#fff", strokeWeight: 3 };
+    if (!ready || !me || !map.current || !L) return;
+    const icon: LeafletIcon = recording
+      ? L.divIcon({
+          className: "",
+          html: `<div style="transform:rotate(${heading}deg)"><svg width="34" height="34" viewBox="-17 -17 34 34"><path d="M0,-14 L10,10 L0,4 L-10,10 Z" fill="#4ea1ff" stroke="#fff" stroke-width="2.5"/></svg></div>`,
+          iconSize: [34, 34],
+          iconAnchor: [17, 17],
+        })
+      : L.divIcon({
+          className: "",
+          html: `<div style="width:18px;height:18px;border-radius:9999px;background:#4ea1ff;border:3px solid #fff;box-shadow:0 0 0 2px rgba(0,0,0,.25)"></div>`,
+          iconSize: [18, 18],
+          iconAnchor: [9, 9],
+        });
     if (!meMarker.current) {
-      meMarker.current = new google.maps.Marker({ map: map.current, position: me, zIndex: 999, icon });
-    } else { meMarker.current.setPosition(me); meMarker.current.setIcon(icon); }
-  }, [ready, me, recording, heading]);
+      meMarker.current = L.marker(me, { icon, zIndexOffset: 999 }).addTo(map.current);
+    } else {
+      meMarker.current.setLatLng(me);
+      meMarker.current.setIcon(icon);
+    }
+  }, [ready, me, recording, heading, L]);
 
   // Stop markers
   useEffect(() => {
-    if (!ready || !map.current) return;
-    markers.current.forEach((m) => m.setMap(null));
-    markers.current = stops.map((s, i) => new google.maps.Marker({
-      map: map.current, position: s, title: s.name,
-      label: { text: String(i + 1), color: "#111", fontWeight: "700" },
-      icon: { path: google.maps.SymbolPath.CIRCLE, scale: 13, fillColor: COLORS.stop, fillOpacity: 1, strokeColor: "#111", strokeWeight: 2 },
-    }));
-  }, [ready, stops]);
+    if (!ready || !map.current || !L) return;
+    const instance = map.current;
+    markers.current.forEach((m) => m.remove());
+    markers.current = stops.map((s, i) => L.marker(s, { title: s.name, icon: numberIcon(L, String(i + 1)) }).addTo(instance));
+  }, [ready, stops, L]);
 
   // Live recorded line
   useEffect(() => {
-    if (!ready || !map.current) return;
-    if (!liveLine.current) liveLine.current = new google.maps.Polyline({ map: map.current, strokeColor: COLORS.live, strokeOpacity: 0.9, strokeWeight: 5 });
-    liveLine.current.setPath(raw);
-  }, [ready, raw]);
+    if (!ready || !map.current || !L) return;
+    if (!liveLine.current) liveLine.current = L.polyline([], { color: COLORS.live, weight: 5, opacity: 0.9 }).addTo(map.current);
+    liveLine.current.setLatLngs(raw);
+  }, [ready, raw, L]);
 
   const loadRoutes = useCallback(() => {
     setRoutes(readStore<SavedRoute>(ROUTES_KEY));
@@ -344,25 +387,21 @@ export function DeliveryMap() {
   }
 
   function clearLines() {
-    planLine.current?.setMap(null); planLine.current = null;
+    planLine.current?.remove(); planLine.current = null;
     plannedPath.current = [];
-    snapLine.current?.setMap(null); snapLine.current = null;
+    snapLine.current?.remove(); snapLine.current = null;
   }
 
-  function drawPlan(polyline: string) {
-    const decoded = google.maps.geometry.encoding.decodePath(polyline);
+  function drawPlan(points: LatLng[]) {
+    if (!L || !map.current) return;
     clearLines();
-    plannedPath.current = decoded.map((p) => p.toJSON());
-    planLine.current = new google.maps.Polyline({
-      map: map.current, path: decoded,
-      strokeColor: COLORS.plan, strokeOpacity: 1, strokeWeight: 7, zIndex: 20,
-      icons: [{ icon: { path: google.maps.SymbolPath.FORWARD_CLOSED_ARROW, fillColor: COLORS.plan, fillOpacity: 1, strokeColor: getComputedStyle(document.documentElement).getPropertyValue("--route-arrow").trim(), strokeOpacity: 1, strokeWeight: 2, scale: 3 }, offset: "35px", repeat: "90px" }],
-    });
+    plannedPath.current = points;
+    planLine.current = L.polyline(points, { color: COLORS.plan, weight: 7, opacity: 1 }).addTo(map.current);
   }
 
   async function optimize(list: Stop[] = stops, origin = me, overview = true) {
     if (!origin) { toast.error("Preciso da sua localização para planejar."); return false; }
-    if (!list.length || !ready || !map.current) return false;
+    if (!list.length || !ready || !map.current || !L) return false;
     setBusy(true);
     try {
       const r = await planRoute({ origin, stops: list.map(({ lat, lng }) => ({ lat, lng })) });
@@ -370,9 +409,7 @@ export function DeliveryMap() {
       setStops(ordered);
       remainingStops.current = ordered;
       drawPlan(r.polyline);
-      const b = new google.maps.LatLngBounds();
-      plannedPath.current.forEach((p) => b.extend(p));
-      if (overview) map.current?.fitBounds(b, 60);
+      if (overview && plannedPath.current.length) map.current.fitBounds(L.latLngBounds(plannedPath.current), { padding: [60, 60] });
       setPlan(r);
       setStepIndex(0);
       return true;
@@ -421,7 +458,7 @@ export function DeliveryMap() {
     } catch { toast.error("Não consegui sua localização precisa. Ative o GPS e tente novamente."); setBusy(false); return; }
     if (stops.length && !(await optimize(stops, origin, false))) return;
     setBusy(false);
-    snapLine.current?.setMap(null); snapLine.current = null;
+    snapLine.current?.remove(); snapLine.current = null;
     setRaw([origin]);
     setStartedAt(new Date().toISOString());
     startWatch();
@@ -464,23 +501,18 @@ export function DeliveryMap() {
   }
 
   function drawSnapped(path: LatLng[]) {
-    if (!map.current) return;
+    if (!L || !map.current) return;
     clearLines();
-    snapLine.current = new google.maps.Polyline({ map: map.current, path, strokeColor: COLORS.snapped, strokeOpacity: 1, strokeWeight: 6, zIndex: 10 });
-    const b = new google.maps.LatLngBounds();
-    path.forEach((p) => b.extend(p));
-    if (path.length) map.current?.fitBounds(b, 60);
+    snapLine.current = L.polyline(path, { color: COLORS.snapped, weight: 6, opacity: 1 }).addTo(map.current);
+    if (path.length) map.current.fitBounds(L.latLngBounds(path), { padding: [60, 60] });
   }
 
   function showRoute(r: SavedRoute) {
-    if (!map.current || recording) return;
+    if (!map.current || !L || recording) return;
     setPlan(null);
     drawSnapped(r.snapped_path?.length ? r.snapped_path : r.raw_path);
-    markers.current.forEach((m) => m.setMap(null));
-    markers.current = (r.stops ?? []).map((s, i) => new google.maps.Marker({
-      map: map.current, position: s, label: { text: String(i + 1), color: "#111", fontWeight: "700" },
-      icon: { path: google.maps.SymbolPath.CIRCLE, scale: 13, fillColor: COLORS.stop, fillOpacity: 1, strokeColor: "#111", strokeWeight: 2 },
-    }));
+    markers.current.forEach((m) => m.remove());
+    markers.current = (r.stops ?? []).map((s, i) => L.marker(s, { icon: numberIcon(L, String(i + 1)) }).addTo(map.current!));
     setOpen(false);
   }
 
@@ -505,7 +537,7 @@ export function DeliveryMap() {
     <div className="relative h-[100dvh] w-full overflow-hidden bg-background">
       <div
         ref={mapEl}
-        className="absolute left-1/2 top-1/2 transition-transform duration-300 ease-out"
+        className="absolute left-1/2 top-1/2 z-0 transition-transform duration-300 ease-out"
         style={recording
           ? { width: "150vmax", height: "150vmax", transform: `translate(-50%, -50%) rotate(${-heading}deg)` }
           : { width: "100%", height: "100%", transform: "translate(-50%, -50%)" }}
@@ -646,7 +678,7 @@ export function DeliveryMap() {
                     <p className="text-center text-sm text-muted-foreground">
                       Previsto: <b className="text-foreground">{km(plan.distanceMeters)}</b> · {Math.round(plan.durationSeconds / 60)} min
                     </p>
-                    <p className="text-xs text-muted-foreground">Rotas de moto estão em fase de testes no Google; podem não incluir vias adequadas. Respeite a sinalização.</p>
+                    <p className="text-xs text-muted-foreground">Rotas de moto estão em fase de testes; podem não incluir vias adequadas. Respeite a sinalização.</p>
                     {plan.steps.length > 0 && <details className="border-t border-border pt-2">
                       <summary className="cursor-pointer text-sm font-semibold">Conversões · {plan.steps.length}</summary>
                       <ol className="mt-2 max-h-36 space-y-2 overflow-auto">

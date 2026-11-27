@@ -7,9 +7,9 @@ sou um moto boy e preciso de um mapa inteligente que salva as rotas das entregas
 ## Como o app funciona hoje
 
 O app é um **SPA estático**: todo o código roda no navegador e pode ser hospedado em qualquer
-host de arquivos estáticos, como o **GitHub Pages**. Não existe servidor no runtime — as chamadas
-ao Google Maps (busca de endereços, rotas, alinhamento às ruas e geocodificação) acontecem
-direto do navegador com uma **chave do Google Maps do próprio dono do app**.
+host de arquivos estáticos, como o **GitHub Pages**. Não existe servidor no runtime — o mapa e a
+busca de endereços usam o **[MapTiler](https://www.maptiler.com/)** (tiles e geocodificação) e o
+cálculo de rotas e o alinhamento às ruas usam o **OSRM** público, tudo direto do navegador.
 
 ## Rodar localmente
 
@@ -22,19 +22,17 @@ npm run dev
 
 ### Variáveis de ambiente
 
-- `VITE_GOOGLE_MAPS_BROWSER_KEY`: **sua** chave do Google Maps. Sem ela o mapa e a busca não carregam.
+- `VITE_MAPTILER_KEY`: **sua** chave do MapTiler. Sem ela o mapa e a busca não carregam.
 
 Não há login nem banco de dados: as rotas gravadas e os clientes salvos ficam no próprio
 navegador (localStorage do aparelho), não em servidor.
 
 ## Publicar no GitHub Pages
 
-1. **Chave do Google Maps** — no [Google Cloud Console](https://console.cloud.google.com/):
-   - Ative as APIs: **Maps JavaScript API**, **Places API (New)**, **Routes API**, **Roads API** e **Geocoding API**.
-   - Crie uma chave de API e, em *Restrições de aplicativo*, escolha **Sites** e adicione
-     `https://SEU-USUARIO.github.io/*`.
+1. **Chave do MapTiler** — crie uma conta gratuita em [maptiler.com](https://www.maptiler.com/cloud/)
+   e copie a chave em *Account → API keys*. Não precisa de cartão de crédito.
 2. **Variável no GitHub** — em *Settings → Secrets and variables → Actions → Variables*, crie:
-   - `VITE_GOOGLE_MAPS_BROWSER_KEY` = a chave criada acima.
+   - `VITE_MAPTILER_KEY` = a chave criada acima.
    - (Opcional) `BASE_PATH` = `/` se o repositório for `<usuario>.github.io` ou usar domínio próprio.
      Em site de projeto (`<usuario>.github.io/<repo>/`) não precisa: o pipeline usa `/<repo>/` sozinho.
 3. **Ativar o Pages** — em *Settings → Pages → Build and deployment → Source*, escolha **GitHub Actions**.

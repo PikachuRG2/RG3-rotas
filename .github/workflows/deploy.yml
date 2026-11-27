@@ -34,10 +34,9 @@ jobs:
           # usuário ("<user>.github.io") ou domínio próprio, defina a variável de
           # repositório BASE_PATH como "/".
           BASE_PATH: ${{ vars.BASE_PATH || format('/{0}/', github.event.repository.name) }}
-          # Chave do Google Maps do dono do app (Settings → Secrets and variables →
-          # Actions → Variables). Ela fica embutida no site, então restrinja por
-          # referrer HTTP em https://<user>.github.io/*.
-          VITE_GOOGLE_MAPS_BROWSER_KEY: ${{ vars.VITE_GOOGLE_MAPS_BROWSER_KEY }}
+          # Chave do MapTiler do dono do app (Settings → Secrets and variables →
+          # Actions → Variables). Ela fica embutida no site.
+          VITE_MAPTILER_KEY: ${{ vars.VITE_MAPTILER_KEY }}
 
       - name: Preparar site para o Pages
         run: node scripts/prepare-pages.mjs

@@ -1,230 +1,211 @@
-import type { NavigationStep } from "@/lib/navigation";
+import type { NavigationStep } from "./navigation";
 
 export type LatLng = { lat: number; lng: number };
-
-// Google Maps Platform calls made straight from the browser. The key is baked into
-// the static bundle at build time (VITE_GOOGLE_MAPS_BROWSER_KEY) and must be
-// restricted by HTTP referrer in Google Cloud — see README for the APIs to enable.
-function mapsApiKey(): string {
-  const env = import.meta.env as Record<string, string | undefined>;
-  const key = env["VITE_GOOGLE_MAPS_BROWSER_KEY"];
-  if (!key) throw new Error("Chave do Google Maps não configurada (VITE_GOOGLE_MAPS_BROWSER_KEY).");
-  return key;
-}
-
-async function errorDetail(res: Response): Promise<string> {
-  const text = await res.text().catch(() => "");
-  try {
-    const body = JSON.parse(text) as { error?: { message?: string } };
-    if (body.error?.message) return body.error.message;
-  } catch {
-    /* body is not JSON */
-  }
-  return text.slice(0, 300);
-}
-
-async function check(res: Response): Promise<Record<string, unknown>> {
-  if (res.status === 403) {
-    throw new Error(`Google Maps negou o acesso (403). Confira se a chave está liberada para este site. ${await errorDetail(res)}`);
-  }
-  if (!res.ok) throw new Error(`Erro do Google Maps [${res.status}]: ${await errorDetail(res)}`);
-  return (await res.json()) as Record<string, unknown>;
-}
-
-const textSearchHeaders = () => ({
-  "Content-Type": "application/json",
-  "X-Goog-Api-Key": mapsApiKey(),
-  "X-Goog-FieldMask": "places.id,places.displayName,places.formattedAddress,places.location",
-});
-
-export async function searchPlaces(input: { query: string; bias?: LatLng }) {
-  const query = String(input.query ?? "").trim().slice(0, 200);
-  if (query.length < 3) throw new Error("Digite pelo menos 3 letras.");
-
-  const body: Record<string, unknown> = { textQuery: query, pageSize: 6, languageCode: "pt-BR" };
-  if (input.bias) {
-    body["locationBias"] = {
-      circle: { center: { latitude: input.bias.lat, longitude: input.bias.lng }, radius: 30000 },
-    };
-  }
-
-  const osmP = searchOsm(query, input.bias).catch(() => []);
-  const res = await fetch("https://places.googleapis.com/v1/places:searchText", {
-    method: "POST",
-    headers: textSearchHeaders(),
-    body: JSON.stringify(body),
-  });
-  const json = (await check(res)) as {
-    places?: { id: string; displayName?: { text: string }; formattedAddress?: string; location: { latitude: number; longitude: number } }[];
-  };
-  const osm = await osmP;
-  const google = (json.places ?? []).map((p) => ({
-    id: p.id,
-    name: p.displayName?.text ?? "",
-    address: p.formattedAddress ?? "",
-    lat: p.location.latitude,
-    lng: p.location.longitude,
-  }));
-  return [...osm, ...google].slice(0, 10);
-}
-
-// OpenStreetMap (Nominatim) address search — often has more complete street numbers in Brazil.
-async function searchOsm(q: string, bias?: LatLng) {
-  const u = new URL("https://nominatim.openstreetmap.org/search");
-  u.searchParams.set("q", q);
-  u.searchParams.set("format", "jsonv2");
-  u.searchParams.set("limit", "5");
-  u.searchParams.set("countrycodes", "br");
-  u.searchParams.set("accept-language", "pt-BR");
-  if (bias) {
-    const d = 0.3;
-    u.searchParams.set("viewbox", `${bias.lng - d},${bias.lat + d},${bias.lng + d},${bias.lat - d}`);
-  }
-  const res = await fetch(u);
-  if (!res.ok) return [];
-  const list = (await res.json()) as { place_id: number; name?: string; display_name: string; lat: string; lon: string }[];
-  return list.map((p) => ({
-    id: `osm-${p.place_id}`,
-    name: p.name || p.display_name.split(",")[0] || "",
-    address: `${p.display_name} · OSM`,
-    lat: Number(p.lat),
-    lng: Number(p.lon),
-  }));
-}
-
+export type Place = { id: string; name: string; address: string; lat: number; lng: number };
 export type RoutePlan = {
-  polyline: string;
+  polyline: LatLng[];
   distanceMeters: number;
   durationSeconds: number;
   steps: NavigationStep[];
   order: number[];
 };
 
-export async function planRoute(input: { origin: LatLng; stops: LatLng[] }): Promise<RoutePlan> {
-  const { origin, stops } = input;
-  if (!origin || !Array.isArray(stops) || stops.length < 1 || stops.length > 25)
-    throw new Error("Adicione de 1 a 25 entregas.");
-  const wp = (p: LatLng) => ({ location: { latLng: { latitude: p.lat, longitude: p.lng } } });
-  const destination = stops[stops.length - 1];
-  if (!destination) throw new Error("Adicione uma entrega.");
+const MAPTILER = "https://api.maptiler.com";
+// Servidor público de demonstração do OSRM: sem chave, mas sem SLA. Para uso
+// intenso, troque por um provedor próprio (self-hosted ou pago).
+const OSRM = "https://router.project-osrm.org";
 
-  const res = await fetch("https://routes.googleapis.com/directions/v2:computeRoutes", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Goog-Api-Key": mapsApiKey(),
-      "X-Goog-FieldMask":
-        "routes.distanceMeters,routes.duration,routes.polyline.encodedPolyline,routes.optimizedIntermediateWaypointIndex,routes.legs.steps.navigationInstruction,routes.legs.steps.distanceMeters,routes.legs.steps.startLocation,routes.legs.steps.endLocation",
-    },
-    body: JSON.stringify({
-      origin: wp(origin),
-      destination: wp(destination),
-      intermediates: stops.slice(0, -1).map(wp),
-      travelMode: "TWO_WHEELER",
-      optimizeWaypointOrder: stops.length > 2,
-      languageCode: "pt-BR",
-    }),
+function env(key: string): string | undefined {
+  return (import.meta.env as Record<string, string | undefined>)[key];
+}
+
+/** Chave do MapTiler (mapa e busca de endereço). */
+export function maptilerKey(): string {
+  const key = env("VITE_MAPTILER_KEY");
+  if (!key) throw new Error("Chave do MapTiler não configurada (VITE_MAPTILER_KEY).");
+  return key;
+}
+
+/** URL dos tiles raster do mapa, para o Leaflet. */
+export function maptilerTiles(key: string): string {
+  return `${MAPTILER}/maps/streets-v4/256/{z}/{x}/{y}.png?key=${encodeURIComponent(key)}`;
+}
+
+/** Decodifica polyline codificada com precisão 5 — formato devolvido pelo OSRM. */
+export function decodePolyline(encoded: string): LatLng[] {
+  const points: LatLng[] = [];
+  let index = 0;
+  let lat = 0;
+  let lng = 0;
+  while (index < encoded.length) {
+    let shift = 0;
+    let result = 0;
+    let byte: number;
+    do { byte = encoded.charCodeAt(index++) - 63; result |= (byte & 0x1f) << shift; shift += 5; } while (byte >= 0x20);
+    lat += result & 1 ? ~(result >> 1) : result >> 1;
+    shift = 0;
+    result = 0;
+    do { byte = encoded.charCodeAt(index++) - 63; result |= (byte & 0x1f) << shift; shift += 5; } while (byte >= 0x20);
+    lng += result & 1 ? ~(result >> 1) : result >> 1;
+    points.push({ lat: lat / 1e5, lng: lng / 1e5 });
+  }
+  return points;
+}
+
+type MaptilerFeature = { id: string; text: string; place_name: string; center: [number, number] };
+
+async function maptilerGeocode(query: string, params: Record<string, string>): Promise<MaptilerFeature[]> {
+  // A vírgula das coordenadas ("lng,lat") precisa ficar literal na URL.
+  const path = encodeURIComponent(query).replace(/%2C/g, ",");
+  const search = new URLSearchParams({ key: maptilerKey(), language: "pt", ...params });
+  const res = await fetch(`${MAPTILER}/geocoding/${path}.json?${search.toString()}`);
+  if (!res.ok) throw new Error(`Busca de endereço falhou (${res.status}).`);
+  const data = (await res.json()) as { features?: MaptilerFeature[] };
+  return data.features ?? [];
+}
+
+export async function searchPlaces(input: { query: string; bias?: LatLng }): Promise<Place[]> {
+  const params: Record<string, string> = { limit: "6" };
+  if (input.bias) params["proximity"] = `${input.bias.lng},${input.bias.lat}`;
+  const features = await maptilerGeocode(input.query.trim(), params);
+  return features.map((f) => ({
+    id: f.id,
+    name: f.text || f.place_name,
+    address: f.place_name,
+    lat: f.center[1],
+    lng: f.center[0],
+  }));
+}
+
+export async function reverseGeocode(pos: LatLng): Promise<{ address: string; street: string }> {
+  const features = await maptilerGeocode(`${pos.lng},${pos.lat}`, { limit: "1" });
+  const feature = features[0];
+  return { address: feature?.place_name ?? "", street: feature?.text ?? "" };
+}
+
+type OsrmManeuver = { type: string; modifier?: string; location: [number, number]; exit?: number };
+type OsrmStep = { distance: number; duration: number; name: string; geometry: string; maneuver: OsrmManeuver };
+type OsrmRoute = {
+  code: string;
+  message?: string;
+  routes?: { geometry: string; distance: number; duration: number; legs: { steps: OsrmStep[] }[] }[];
+};
+type OsrmTrip = { code: string; waypoints?: { waypoint_index: number }[] };
+type OsrmMatch = { code: string; matchings?: { geometry: string }[] };
+
+const coordsOf = (points: LatLng[]) => points.map((p) => `${p.lng.toFixed(6)},${p.lat.toFixed(6)}`).join(";");
+
+async function osrm<T>(path: string): Promise<T> {
+  const res = await fetch(`${OSRM}${path}`);
+  if (!res.ok) throw new Error(`Serviço de rotas indisponível (${res.status}).`);
+  return (await res.json()) as T;
+}
+
+function maneuverOf(step: OsrmStep): string {
+  const { type, modifier } = step.maneuver;
+  const mod = (modifier ?? "").toLowerCase();
+  if (mod.includes("uturn")) return mod.includes("left") ? "U_TURN_LEFT" : "U_TURN";
+  if (mod.includes("left")) return "TURN_LEFT";
+  if (mod.includes("right")) return "TURN_RIGHT";
+  if (type === "roundabout" || type === "rotary" || type === "roundabout turn") return "ROUNDABOUT";
+  if (type === "arrive") return "ARRIVE";
+  return "STRAIGHT";
+}
+
+function instructionFor(step: OsrmStep): string {
+  const { type, modifier, exit } = step.maneuver;
+  const mod = (modifier ?? "").toLowerCase();
+  const street = step.name ? ` na ${step.name}` : "";
+  if (type === "depart") return `Siga${street}`;
+  if (type === "arrive") return "Você chegou ao destino";
+  if (type === "roundabout" || type === "rotary" || type === "roundabout turn")
+    return `Entre na rotatória${exit ? ` e saia na ${exit}ª saída` : ""}`;
+  if (mod.includes("uturn")) return "Faça o retorno";
+  if (mod.includes("sharp left")) return `Vire acentuadamente à esquerda${street}`;
+  if (mod.includes("sharp right")) return `Vire acentuadamente à direita${street}`;
+  if (mod.includes("slight left")) return `Vire levemente à esquerda${street}`;
+  if (mod.includes("slight right")) return `Vire levemente à direita${street}`;
+  if (mod.includes("left")) return `Vire à esquerda${street}`;
+  if (mod.includes("right")) return `Vire à direita${street}`;
+  if (type === "merge") return `Entre na via${street}`;
+  if (type === "fork") return `Siga pela bifurcação${street}`;
+  return `Continue${street}`;
+}
+
+function toSteps(steps: OsrmStep[]): NavigationStep[] {
+  return steps.map((step) => {
+    const geometry = decodePolyline(step.geometry);
+    const fallback = { lat: step.maneuver.location[1], lng: step.maneuver.location[0] };
+    const start = geometry[0] ?? fallback;
+    const end = geometry[geometry.length - 1] ?? start;
+    return {
+      instruction: instructionFor(step),
+      maneuver: maneuverOf(step),
+      distanceMeters: step.distance,
+      start,
+      end,
+    };
   });
-  const json = (await check(res)) as {
-    routes?: {
-      distanceMeters?: number;
-      duration?: string;
-      polyline?: { encodedPolyline?: string };
-      optimizedIntermediateWaypointIndex?: number[];
-      legs?: {
-        steps?: {
-          navigationInstruction?: { instructions?: string; maneuver?: string };
-          distanceMeters?: number;
-          startLocation?: { latLng?: { latitude?: number; longitude?: number } };
-          endLocation?: { latLng?: { latitude?: number; longitude?: number } };
-        }[];
-      }[];
-    }[];
-  };
-  const r = json.routes?.[0];
-  if (!r?.polyline?.encodedPolyline) throw new Error("Nenhuma rota encontrada.");
-  const durationSeconds = Number(r.duration?.replace(/s$/, ""));
-  if (!r.duration || !Number.isFinite(durationSeconds) || durationSeconds < 0) throw new Error("Tempo da rota inválido.");
-  const steps: NavigationStep[] = (r.legs ?? []).flatMap((leg) =>
-    (leg.steps ?? []).flatMap((step) => {
-      const start = step.startLocation?.latLng;
-      const end = step.endLocation?.latLng;
-      if (!start || !end || !step.navigationInstruction?.instructions) return [];
-      const startLat = start.latitude ?? 0,
-        startLng = start.longitude ?? 0;
-      const endLat = end.latitude ?? 0,
-        endLng = end.longitude ?? 0;
-      if (![startLat, startLng, endLat, endLng].every(Number.isFinite)) throw new Error("Coordenadas da rota inválidas.");
-      return [
-        {
-          instruction: step.navigationInstruction.instructions,
-          maneuver: step.navigationInstruction.maneuver ?? "STRAIGHT",
-          distanceMeters: step.distanceMeters ?? 0,
-          start: { lat: startLat, lng: startLng },
-          end: { lat: endLat, lng: endLng },
-        },
-      ];
-    }),
+}
+
+/** Melhor ordem de visita das entregas (OSRM Trip). Cai para a ordem do usuário se falhar. */
+async function bestOrder(origin: LatLng, stops: LatLng[]): Promise<number[]> {
+  const identity = stops.map((_, i) => i);
+  if (stops.length < 3) return identity;
+  try {
+    const data = await osrm<OsrmTrip>(
+      `/trip/v1/driving/${coordsOf([origin, ...stops])}?roundtrip=false&source=first&destination=any&geometries=polyline`,
+    );
+    const rest = data.waypoints?.slice(1);
+    if (data.code !== "Ok" || !rest || rest.length !== stops.length) return identity;
+    const order = new Array<number>(stops.length).fill(-1);
+    rest.forEach((waypoint, input) => {
+      const position = waypoint.waypoint_index;
+      if (position >= 1 && position <= stops.length) order[position - 1] = input;
+    });
+    return order.includes(-1) ? identity : order;
+  } catch {
+    return identity;
+  }
+}
+
+export async function planRoute(input: { origin: LatLng; stops: LatLng[] }): Promise<RoutePlan> {
+  if (!input.stops.length) throw new Error("Adicione pelo menos uma entrega.");
+  const order = await bestOrder(input.origin, input.stops);
+  const points = [input.origin, ...order.map((i) => input.stops[i] as LatLng)];
+  const data = await osrm<OsrmRoute>(
+    `/route/v1/driving/${coordsOf(points)}?overview=full&geometries=polyline&steps=true`,
   );
-  const middle = stops.length - 1;
-  const order =
-    r.optimizedIntermediateWaypointIndex && r.optimizedIntermediateWaypointIndex.length === middle
-      ? [...r.optimizedIntermediateWaypointIndex, middle]
-      : stops.map((_, i) => i);
+  const route = data.routes?.[0];
+  if (data.code !== "Ok" || !route) throw new Error(data.message || "Não consegui calcular a rota.");
   return {
-    polyline: r.polyline.encodedPolyline,
-    distanceMeters: r.distanceMeters ?? 0,
-    durationSeconds,
-    steps,
+    polyline: decodePolyline(route.geometry),
+    distanceMeters: route.distance,
+    durationSeconds: route.duration,
+    steps: toSteps(route.legs.flatMap((leg) => leg.steps)),
     order,
   };
 }
 
+/** Alinha o trajeto gravado às ruas (OSRM Match), em blocos de 100 pontos. */
 export async function snapPath(input: { points: LatLng[] }): Promise<LatLng[]> {
-  const pts = Array.isArray(input.points) ? input.points.slice(0, 3000) : [];
-  if (pts.length < 2) throw new Error("Trajeto muito curto.");
-  const key = mapsApiKey();
-  const out: LatLng[] = [];
-  // Roads API: max 100 points per request; overlap chunks by 1 point for continuity.
-  for (let i = 0; i < pts.length - 1; i += 99) {
-    const chunk = pts.slice(i, i + 100);
-    const path = chunk.map((p) => `${p.lat.toFixed(6)},${p.lng.toFixed(6)}`).join("|");
-    const res = await fetch(
-      `https://roads.googleapis.com/v1/snapToRoads?interpolate=true&key=${encodeURIComponent(key)}&path=${encodeURIComponent(path)}`,
+  const points = input.points;
+  if (points.length < 2) return points;
+  const snapped: LatLng[] = [];
+  for (let i = 0; i < points.length - 1; i += 99) {
+    const chunk = points.slice(i, i + 100);
+    const radiuses = chunk.map(() => 50).join(";");
+    const data = await osrm<OsrmMatch>(
+      `/match/v1/driving/${coordsOf(chunk)}?overview=full&geometries=polyline&radiuses=${radiuses}`,
     );
-    const json = (await check(res)) as { snappedPoints?: { location: { latitude: number; longitude: number } }[] };
-    for (const s of json.snappedPoints ?? []) out.push({ lat: s.location.latitude, lng: s.location.longitude });
+    const geometry = data.matchings?.flatMap((m) => decodePolyline(m.geometry)) ?? [];
+    if (data.code !== "Ok" || !geometry.length) throw new Error("Não encontrei ruas próximas ao trajeto.");
+    snapped.push(...(snapped.length ? geometry.slice(1) : geometry));
   }
-  return out;
+  return snapped;
 }
 
-export async function reverseGeocode(input: LatLng): Promise<{ address: string; street: string }> {
-  const lat = Number(input.lat),
-    lng = Number(input.lng);
-  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180)
-    throw new Error("Localização inválida.");
-  const key = mapsApiKey();
-  const json = (await check(
-    await fetch(
-      `https://maps.googleapis.com/maps/api/geocode/json?latlng=${lat},${lng}&language=pt-BR&result_type=street_address|premise&key=${encodeURIComponent(key)}`,
-    ),
-  )) as {
-    results?: { formatted_address: string; address_components: { long_name: string; types: string[] }[] }[];
-  };
-  let r = json.results?.[0];
-  if (!r) {
-    const fallback = (await check(
-      await fetch(`https://maps.googleapis.com/maps/api/geocode/json?latlng=${lat},${lng}&language=pt-BR&key=${encodeURIComponent(key)}`),
-    )) as typeof json;
-    r = fallback.results?.[0];
-  }
-  const street = r?.address_components.find((c) => c.types.includes("route"))?.long_name ?? "";
-  return { address: r?.formatted_address ?? "", street };
-}
-
-// Short Google Maps links (maps.app.goo.gl) only reveal the target after a redirect,
-// which a browser cannot read cross-origin. Ask the rider to paste the address or the
-// coordinates instead of the short link.
+// Links curtos (maps.app.goo.gl) não abrem no navegador por causa do CORS.
 export async function resolveMapsLink(_input: { url: string }): Promise<{ url: string }> {
   throw new Error("Links curtos do Google Maps não abrem aqui. Abra o link e cole o endereço ou as coordenadas.");
 }
