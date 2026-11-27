@@ -38,8 +38,6 @@ jobs:
           # Actions → Variables). Ela fica embutida no site, então restrinja por
           # referrer HTTP em https://<user>.github.io/*.
           VITE_GOOGLE_MAPS_BROWSER_KEY: ${{ vars.VITE_GOOGLE_MAPS_BROWSER_KEY }}
-          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
-          VITE_SUPABASE_PUBLISHABLE_KEY: ${{ vars.VITE_SUPABASE_PUBLISHABLE_KEY }}
 
       - name: Preparar site para o Pages
         run: node scripts/prepare-pages.mjs

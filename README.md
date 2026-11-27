@@ -22,8 +22,10 @@ npm run dev
 
 ### Variáveis de ambiente
 
-- `VITE_SUPABASE_URL` / `VITE_SUPABASE_PUBLISHABLE_KEY`: login e banco (já preenchidas no `.env`).
 - `VITE_GOOGLE_MAPS_BROWSER_KEY`: **sua** chave do Google Maps. Sem ela o mapa e a busca não carregam.
+
+Não há login nem banco de dados: as rotas gravadas e os clientes salvos ficam no próprio
+navegador (localStorage do aparelho), não em servidor.
 
 ## Publicar no GitHub Pages
 

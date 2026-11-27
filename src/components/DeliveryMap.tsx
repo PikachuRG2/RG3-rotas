@@ -1,7 +1,6 @@
 /// <reference types="@types/google.maps" />
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { supabase } from "@/integrations/supabase/client";
 import { searchPlaces, planRoute, snapPath, reverseGeocode, resolveMapsLink, mapsApiKey } from "@/lib/maps";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -22,7 +21,23 @@ type SavedRoute = {
 };
 
 const REC_KEY = "rotamoto-recording";
+const ROUTES_KEY = "rotamoto-routes";
+const CLIENTS_KEY = "rotamoto-clients";
 const COLORS = { plan: "#7aa7ff", live: "#ff8a3d", snapped: "#f5c518", stop: "#2fd07a" };
+
+// Sem login/back-end: rotas e clientes ficam salvos no próprio aparelho.
+function readStore<T>(key: string): T[] {
+  try {
+    const value = JSON.parse(localStorage.getItem(key) ?? "[]") as unknown;
+    return Array.isArray(value) ? (value as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+function writeStore<T>(key: string, items: T[]) {
+  localStorage.setItem(key, JSON.stringify(items));
+}
+const uid = () => crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 
 function loadMaps(): Promise<void> {
   const w = window as unknown as Record<string, unknown>;
@@ -131,7 +146,7 @@ export function DeliveryMap() {
     });
   }, [recording, me, plan]);
 
-  // Release GPS on sign-out/unmount and invalidate in-flight route updates.
+  // Release GPS on unmount and invalidate in-flight route updates.
   useEffect(() => () => {
     navigationSession.current++;
     if (watchId.current !== null) navigator.geolocation.clearWatch(watchId.current);
@@ -235,10 +250,8 @@ export function DeliveryMap() {
     liveLine.current.setPath(raw);
   }, [ready, raw]);
 
-  const loadRoutes = useCallback(async () => {
-    const { data, error } = await supabase.from("delivery_routes").select("*").order("created_at", { ascending: false }).limit(50);
-    if (error) { toast.error(error.message); return; }
-    setRoutes((data ?? []) as unknown as SavedRoute[]);
+  const loadRoutes = useCallback(() => {
+    setRoutes(readStore<SavedRoute>(ROUTES_KEY));
   }, []);
   useEffect(() => { loadRoutes(); }, [loadRoutes]);
 
@@ -258,19 +271,15 @@ export function DeliveryMap() {
     if (recording && startedAt) localStorage.setItem(REC_KEY, JSON.stringify({ raw, stops, startedAt }));
   }, [recording, raw, stops, startedAt]);
 
-  const loadClients = useCallback(async () => {
-    const { data } = await supabase.from("clients").select("id,name,street,address,lat,lng").order("name");
-    setClients(data ?? []);
+  const loadClients = useCallback(() => {
+    setClients(readStore<Client>(CLIENTS_KEY));
   }, []);
   useEffect(() => { loadClients(); }, [loadClients]);
-  const [isAdmin, setIsAdmin] = useState(false);
-  useEffect(() => {
-    supabase.auth.getUser().then(async ({ data }) => {
-      if (!data.user) return;
-      const { data: ok } = await supabase.rpc("has_role", { _user_id: data.user.id, _role: "admin" });
-      setIsAdmin(!!ok);
-    });
-  }, []);
+
+  function persistClients(next: Client[]) {
+    writeStore(CLIENTS_KEY, next);
+    setClients(next);
+  }
 
   async function saveClient() {
     const name = clientName.trim();
@@ -283,18 +292,15 @@ export function DeliveryMap() {
       const pos = { lat: p.coords.latitude, lng: p.coords.longitude };
       let addr = { address: "", street: "" };
       try { addr = await reverseGeocode(pos); } catch { /* keep coords */ }
-      const { error } = await supabase.from("clients").insert({ name: name.slice(0, 100), ...addr, ...pos });
-      if (error) throw error;
+      persistClients([{ id: uid(), name: name.slice(0, 100), ...addr, ...pos }, ...readStore<Client>(CLIENTS_KEY)]);
       toast.success(`${name} salvo${p.coords.accuracy > 30 ? ` (precisão ${Math.round(p.coords.accuracy)} m)` : ""}`);
       setClientName("");
-      loadClients();
     } catch (err) { toast.error((err as Error).message || "Não consegui pegar sua localização."); }
     setSavingClient(false);
   }
 
-  async function deleteClient(id: string) {
-    await supabase.from("clients").delete().eq("id", id);
-    setClients((c) => c.filter((x) => x.id !== id));
+  function deleteClient(id: string) {
+    persistClients(readStore<Client>(CLIENTS_KEY).filter((x) => x.id !== id));
   }
 
   async function routeToClient(c: Client) {
@@ -442,17 +448,19 @@ export function DeliveryMap() {
       toast.error(`Não consegui alinhar às ruas: ${(err as Error).message}. Salvando trajeto do GPS.`);
     }
     const name = stops.length ? stops.map((s) => s.name).slice(0, 2).join(" → ") : "Trajeto livre";
-    const { error } = await supabase.from("delivery_routes").insert({
-      name, stops, raw_path: raw, snapped_path: snapped, distance_m: pathLength(snapped),
-      started_at: startedAt, ended_at: new Date().toISOString(),
-    });
+    const endedAt = new Date().toISOString();
+    const record: SavedRoute = {
+      id: uid(), name, stops, raw_path: raw, snapped_path: snapped, distance_m: pathLength(snapped),
+      started_at: startedAt, ended_at: endedAt, created_at: endedAt,
+    };
+    const next = [record, ...readStore<SavedRoute>(ROUTES_KEY)];
+    writeStore(ROUTES_KEY, next);
+    setRoutes(next);
     setBusy(false);
-    if (error) { toast.error(error.message); return; }
     localStorage.removeItem(REC_KEY);
     drawSnapped(snapped);
     setRaw([]); setStops([]); setPlan(null); setStepIndex(0);
     toast.success("Rota salva!");
-    loadRoutes();
   }
 
   function drawSnapped(path: LatLng[]) {
@@ -476,11 +484,11 @@ export function DeliveryMap() {
     setOpen(false);
   }
 
-  async function removeRoute(id: string) {
-    const { error } = await supabase.from("delivery_routes").delete().eq("id", id);
-    if (error) { toast.error(error.message); return; }
+  function removeRoute(id: string) {
+    const next = readStore<SavedRoute>(ROUTES_KEY).filter((r) => r.id !== id);
+    writeStore(ROUTES_KEY, next);
+    setRoutes(next);
     clearLines();
-    loadRoutes();
   }
 
   const recDistance = pathLength(raw);
@@ -506,7 +514,6 @@ export function DeliveryMap() {
       {/* Top bar */}
       <header className="absolute left-3 right-3 top-3 z-10 flex items-center justify-between gap-2">
         <span className="rounded-lg bg-card/90 px-3 py-1.5 font-display text-2xl font-extrabold uppercase text-primary shadow-panel backdrop-blur">Rota Moto</span>
-        <Button variant="secondary" size="sm" onClick={() => supabase.auth.signOut()}>Sair</Button>
       </header>
 
       {(guidance || arrived) && (
@@ -568,15 +575,11 @@ export function DeliveryMap() {
 
               {tab === "clientes" ? (
                 <div className="space-y-3">
-                  {isAdmin ? (<>
-                  <p className="text-sm text-muted-foreground">Na porta do cliente, digite o nome e salve. Todos os motoboys vão ver.</p>
+                  <p className="text-sm text-muted-foreground">Na porta do cliente, digite o nome e salve usando sua localização atual.</p>
                   <div className="flex gap-2">
                     <Input value={clientName} onChange={(e) => setClientName(e.target.value)} placeholder="Nome do cliente…" className="h-11" />
                     <Button onClick={saveClient} disabled={savingClient} className="h-11">{savingClient ? "Salvando…" : "Salvar minha localização"}</Button>
                   </div>
-                  </>) : (
-                  <p className="text-sm text-muted-foreground">Clientes cadastrados pelo administrador. Toque em um para ver a rota.</p>
-                  )}
                   <ul className="max-h-60 space-y-1.5 overflow-auto">
                     {clients.map((c) => (
                       <li key={c.id} className="flex items-center gap-2 rounded-lg bg-secondary px-3 py-2">
@@ -584,7 +587,7 @@ export function DeliveryMap() {
                           <div className="truncate font-semibold">{c.name}</div>
                           <div className="truncate text-xs text-muted-foreground">{c.address || `${c.lat.toFixed(5)}, ${c.lng.toFixed(5)}`}</div>
                         </button>
-                        {isAdmin && <button onClick={() => deleteClient(c.id)} className="text-muted-foreground hover:text-destructive" aria-label={`Apagar ${c.name}`}>✕</button>}
+                        <button onClick={() => deleteClient(c.id)} className="text-muted-foreground hover:text-destructive" aria-label={`Apagar ${c.name}`}>✕</button>
                       </li>
                     ))}
                     {!clients.length && <li className="py-2 text-center text-sm text-muted-foreground">Nenhum cliente salvo ainda.</li>}
