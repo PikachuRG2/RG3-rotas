@@ -1,5 +1,10 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { DeliveryMap } from "@/components/DeliveryMap";
+import { AuthGate } from "@/components/AuthGate";
+
+function Home() {
+  return <AuthGate>{(user) => <DeliveryMap userId={user.id} />}</AuthGate>;
+}
 
 export const Route = createFileRoute("/")({
   head: () => ({
@@ -12,5 +17,5 @@ export const Route = createFileRoute("/")({
       { name: "twitter:card", content: "summary_large_image" },
     ],
   }),
-  component: DeliveryMap,
+  component: Home,
 });

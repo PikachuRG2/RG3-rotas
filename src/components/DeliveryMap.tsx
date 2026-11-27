@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { maptilerKey, maptilerTiles, searchPlaces, planRoute, snapPath, reverseGeocode, resolveMapsLink } from "@/lib/maps";
 import { Button } from "@/components/ui/button";
@@ -9,15 +9,21 @@ import { advanceStep, distanceBetween, offRouteFixes, shouldRecalculate, navigat
 import { parseCoords } from "@/lib/coords";
 import { useKeepAwake } from "@/hooks/use-keep-awake";
 import { useHeading, requestCompassPermission } from "@/hooks/use-heading";
+import {
+  auth,
+  deleteClient as deleteClientInCloud,
+  deleteRoute as deleteRouteInCloud,
+  loadClients as loadClientsInCloud,
+  loadRoutes as loadRoutesInCloud,
+  saveClient as saveClientInCloud,
+  saveRoute as saveRouteInCloud,
+  type Client,
+  type LatLng,
+  type SavedRoute,
+  type Stop,
+} from "@/lib/db";
 
-type LatLng = { lat: number; lng: number };
-type Client = { id: string; name: string; street: string; address: string; lat: number; lng: number };
 const norm = (t: string) => t.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
-type Stop = { id: string; name: string; address: string; lat: number; lng: number };
-type SavedRoute = {
-  id: string; name: string; stops: Stop[]; snapped_path: LatLng[]; raw_path: LatLng[];
-  distance_m: number; started_at: string | null; ended_at: string | null; created_at: string;
-};
 
 const REC_KEY = "rotamoto-recording";
 const ROUTES_KEY = "rotamoto-routes";
@@ -110,7 +116,7 @@ function haversine(a: LatLng, b: LatLng) {
 const pathLength = (p: LatLng[]) => p.reduce((s, c, i) => { const previous = p[i - 1]; return previous ? s + haversine(previous, c) : s; }, 0);
 const km = (m: number) => `${(m / 1000).toFixed(1)} km`;
 
-export function DeliveryMap() {
+export function DeliveryMap({ userId }: { userId: string }) {
   const mapEl = useRef<HTMLDivElement>(null);
   const map = useRef<LeafletMap | null>(null);
   const markers = useRef<LeafletMarker[]>([]);
@@ -293,11 +299,6 @@ export function DeliveryMap() {
     liveLine.current.setLatLngs(raw);
   }, [ready, raw, L]);
 
-  const loadRoutes = useCallback(() => {
-    setRoutes(readStore<SavedRoute>(ROUTES_KEY));
-  }, []);
-  useEffect(() => { loadRoutes(); }, [loadRoutes]);
-
   // Resume an interrupted recording
   useEffect(() => {
     const saved = localStorage.getItem(REC_KEY);
@@ -314,10 +315,40 @@ export function DeliveryMap() {
     if (recording && startedAt) localStorage.setItem(REC_KEY, JSON.stringify({ raw, stops, startedAt }));
   }, [recording, raw, stops, startedAt]);
 
-  const loadClients = useCallback(() => {
-    setClients(readStore<Client>(CLIENTS_KEY));
-  }, []);
-  useEffect(() => { loadClients(); }, [loadClients]);
+  // Sincroniza com a nuvem: carrega o que já está na conta e envia o que só
+  // existe no aparelho (migração dos endereços salvos antes de haver banco).
+  useEffect(() => {
+    let cancelled = false;
+    const localClients = readStore<Client>(CLIENTS_KEY);
+    const localRoutes = readStore<SavedRoute>(ROUTES_KEY);
+    void (async () => {
+      try {
+        const [cloudClients, cloudRoutes] = await Promise.all([loadClientsInCloud(), loadRoutesInCloud()]);
+        if (cancelled) return;
+        const missingClients = localClients.filter((local) => !cloudClients.some((cloud) => cloud.id === local.id));
+        const missingRoutes = localRoutes.filter((local) => !cloudRoutes.some((cloud) => cloud.id === local.id));
+        await Promise.all([
+          ...missingClients.map((client) => saveClientInCloud(client, userId).catch(() => {})),
+          ...missingRoutes.map((route) => saveRouteInCloud(route, userId).catch(() => {})),
+        ]);
+        if (cancelled) return;
+        const mergedClients = [...missingClients, ...cloudClients];
+        const mergedRoutes = [...missingRoutes, ...cloudRoutes].sort((a, b) => b.created_at.localeCompare(a.created_at));
+        setClients(mergedClients);
+        writeStore(CLIENTS_KEY, mergedClients);
+        setRoutes(mergedRoutes);
+        writeStore(ROUTES_KEY, mergedRoutes);
+        const sent = missingClients.length + missingRoutes.length;
+        if (sent) toast.success(`Enviei ${sent} ${sent === 1 ? "item salvo no aparelho" : "itens salvos no aparelho"} para a nuvem.`);
+      } catch {
+        if (cancelled) return;
+        setClients(localClients);
+        setRoutes(localRoutes);
+        toast.error("Sem conexão com a nuvem. Mostrando o que está salvo no aparelho.");
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [userId]);
 
   function persistClients(next: Client[]) {
     writeStore(CLIENTS_KEY, next);
@@ -335,8 +366,14 @@ export function DeliveryMap() {
       const pos = { lat: p.coords.latitude, lng: p.coords.longitude };
       let addr = { address: "", street: "" };
       try { addr = await reverseGeocode(pos); } catch { /* keep coords */ }
-      persistClients([{ id: uid(), name: name.slice(0, 100), ...addr, ...pos }, ...readStore<Client>(CLIENTS_KEY)]);
-      toast.success(`${name} salvo${p.coords.accuracy > 30 ? ` (precisão ${Math.round(p.coords.accuracy)} m)` : ""}`);
+      const client: Client = { id: uid(), name: name.slice(0, 100), ...addr, ...pos };
+      persistClients([client, ...readStore<Client>(CLIENTS_KEY)]);
+      try {
+        await saveClientInCloud(client, userId);
+        toast.success(`${name} salvo${p.coords.accuracy > 30 ? ` (precisão ${Math.round(p.coords.accuracy)} m)` : ""}`);
+      } catch {
+        toast.warning(`${name} salvo no aparelho, mas não subiu para a nuvem.`);
+      }
       setClientName("");
     } catch (err) { toast.error((err as Error).message || "Não consegui pegar sua localização."); }
     setSavingClient(false);
@@ -344,6 +381,7 @@ export function DeliveryMap() {
 
   function deleteClient(id: string) {
     persistClients(readStore<Client>(CLIENTS_KEY).filter((x) => x.id !== id));
+    void deleteClientInCloud(id).catch(() => toast.error("Apaguei no aparelho, mas a nuvem não respondeu."));
   }
 
   async function routeToClient(c: Client) {
@@ -493,11 +531,14 @@ export function DeliveryMap() {
     const next = [record, ...readStore<SavedRoute>(ROUTES_KEY)];
     writeStore(ROUTES_KEY, next);
     setRoutes(next);
-    setBusy(false);
     localStorage.removeItem(REC_KEY);
     drawSnapped(snapped);
     setRaw([]); setStops([]); setPlan(null); setStepIndex(0);
-    toast.success("Rota salva!");
+    let inCloud = true;
+    try { await saveRouteInCloud(record, userId); } catch { inCloud = false; }
+    setBusy(false);
+    if (inCloud) toast.success("Rota salva!");
+    else toast.warning("Rota salva no aparelho, mas não subiu para a nuvem.");
   }
 
   function drawSnapped(path: LatLng[]) {
@@ -521,6 +562,7 @@ export function DeliveryMap() {
     writeStore(ROUTES_KEY, next);
     setRoutes(next);
     clearLines();
+    void deleteRouteInCloud(id).catch(() => toast.error("Apaguei no aparelho, mas a nuvem não respondeu."));
   }
 
   const recDistance = pathLength(raw);
