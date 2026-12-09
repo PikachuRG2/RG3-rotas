@@ -4,7 +4,7 @@ import { maptilerKey, maptilerTiles, searchPlaces, planRoute, snapPath, reverseG
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { InstallPrompt } from "@/components/InstallPrompt";
-import { ArrowUp, Compass, CornerUpLeft, CornerUpRight, Flag, Navigation, RotateCcw, RotateCw, Volume2, VolumeX } from "lucide-react";
+import { ArrowUp, CornerUpLeft, CornerUpRight, Flag, Navigation, RotateCcw, RotateCw, Volume2, VolumeX } from "lucide-react";
 import { advanceStep, distanceBetween, offRouteFixes, shouldRecalculate, navigationDistance, type NavigationPlan } from "@/lib/navigation";
 import { parseCoords } from "@/lib/coords";
 import { speak, stopSpeaking, unlockVoice, voiceAvailable } from "@/lib/voice";
@@ -119,20 +119,6 @@ function haversine(a: LatLng, b: LatLng) {
 const pathLength = (p: LatLng[]) => p.reduce((s, c, i) => { const previous = p[i - 1]; return previous ? s + haversine(previous, c) : s; }, 0);
 const km = (m: number) => `${(m / 1000).toFixed(1)} km`;
 
-// Tamanho (px) do quadrado em que o mapa vira para cobrir os cantos da tela em
-// qualquer rotação, mas SEM passar do limite de textura dos celulares: no
-// Chrome/Android a camada composta não pode passar de 4096 px por lado em
-// pixels físicos, senão o navegador pinta o mapa inteiro de preto. Usamos a
-// diagonal da tela (o mínimo que cobre em qualquer ângulo) e travamos em
-// 4096 / devicePixelRatio.
-function coverSizePx(): number {
-  if (typeof window === "undefined") return 0;
-  const dpr = window.devicePixelRatio || 1;
-  const need = Math.hypot(window.innerWidth, window.innerHeight);
-  const cap = Math.floor(4096 / dpr) - 1;
-  return Math.max(320, Math.min(need, cap));
-}
-
 export function DeliveryMap({ userId }: { userId: string }) {
   const mapEl = useRef<HTMLDivElement>(null);
   const map = useRef<LeafletMap | null>(null);
@@ -173,10 +159,6 @@ export function DeliveryMap({ userId }: { userId: string }) {
   const [open, setOpen] = useState(true);
   const [voiceOn, setVoiceOn] = useState(true);
   const [isAdmin, setIsAdmin] = useState(false);
-  const [rotation, setRotation] = useState(0);
-  const [twisting, setTwisting] = useState(false);
-  const [coverPx, setCoverPx] = useState(coverSizePx);
-  const rotationRef = useRef(0);
   const spokenInstruction = useRef("");
 
   // Mantém a tela acesa enquanto o app estiver aberto em primeiro plano.
@@ -262,10 +244,10 @@ export function DeliveryMap({ userId }: { userId: string }) {
     return () => { cancelled = true; };
   }, []);
 
-  // Ao iniciar/parar o trajeto (ou girar com os dedos) o contêiner do mapa sai
-  // de "tela cheia" para um quadrado maior, que cobre os cantos quando o mapa
-  // gira. O Leaflet calcula o tamanho só na criação e em `resize` da janela —
-  // por isso os tiles ficavam faltando e só voltavam ao girar o celular. O
+  // Ao iniciar/parar o trajeto o contêiner do mapa sai de "tela cheia" para
+  // "150vmax" (para cobrir os cantos quando o mapa gira com a direção). O Leaflet
+  // calcula o tamanho só na criação e em `resize` da janela — por isso, ao iniciar
+  // a rota, os tiles ficavam faltando e só voltavam ao girar o celular. O
   // ResizeObserver avisa o Leaflet sempre que o contêiner muda de tamanho.
   useEffect(() => {
     if (!ready || !mapEl.current || typeof ResizeObserver === "undefined") return;
@@ -273,72 +255,6 @@ export function DeliveryMap({ userId }: { userId: string }) {
     observer.observe(mapEl.current);
     return () => observer.disconnect();
   }, [ready]);
-
-  // Recalcula o quadrado que cobre a tela (ver coverSizePx) quando a janela muda
-  // de tamanho ou de orientação.
-  useEffect(() => {
-    const update = () => setCoverPx(coverSizePx());
-    update();
-    window.addEventListener("resize", update);
-    window.addEventListener("orientationchange", update);
-    return () => {
-      window.removeEventListener("resize", update);
-      window.removeEventListener("orientationchange", update);
-    };
-  }, []);
-
-  // Guarda o giro atual para o gesto começar sempre do valor certo.
-  useEffect(() => { rotationRef.current = rotation; }, [rotation]);
-
-  // Gira o mapa com dois dedos (360°), como no Google Maps. O Leaflet não tem
-  // rotação nativa, então giramos o contêiner por CSS — como já é feito no modo
-  // rota. O gesto roda na fase de captura e interrompe a propagação do toque,
-  // senão o Leaflet entenderia os dois dedos como zoom por pinça e arrasto.
-  useEffect(() => {
-    const el = mapEl.current;
-    if (!el || !ready || recording) return;
-
-    let startAngle = 0;
-    let startRotation = 0;
-    let active = false;
-
-    const angleOf = (touches: TouchList) => {
-      const a = touches[0];
-      const b = touches[1];
-      return (Math.atan2(b.clientY - a.clientY, b.clientX - a.clientX) * 180) / Math.PI;
-    };
-    const toShortest = (deg: number) => ((deg + 540) % 360) - 180;
-
-    const onStart = (event: TouchEvent) => {
-      if (event.touches.length !== 2) return;
-      active = true;
-      startAngle = angleOf(event.touches);
-      startRotation = rotationRef.current;
-      setTwisting(true);
-    };
-    const onMove = (event: TouchEvent) => {
-      if (!active || event.touches.length !== 2) return;
-      event.stopPropagation();
-      event.preventDefault();
-      setRotation(toShortest(startRotation + angleOf(event.touches) - startAngle));
-    };
-    const onEnd = (event: TouchEvent) => {
-      if (event.touches.length >= 2) return;
-      active = false;
-      setTwisting(false);
-    };
-
-    el.addEventListener("touchstart", onStart, { capture: true, passive: true });
-    el.addEventListener("touchmove", onMove, { capture: true, passive: false });
-    el.addEventListener("touchend", onEnd, { capture: true, passive: true });
-    el.addEventListener("touchcancel", onEnd, { capture: true, passive: true });
-    return () => {
-      el.removeEventListener("touchstart", onStart, { capture: true });
-      el.removeEventListener("touchmove", onMove, { capture: true });
-      el.removeEventListener("touchend", onEnd, { capture: true });
-      el.removeEventListener("touchcancel", onEnd, { capture: true });
-    };
-  }, [ready, recording]);
 
   useEffect(() => {
     if (!ready || !map.current || !L) return;
@@ -709,26 +625,20 @@ export function DeliveryMap({ userId }: { userId: string }) {
   const maneuver = guidance?.maneuver ?? "";
   const DirectionIcon = arrived ? Flag : maneuver.includes("U_TURN") ? (maneuver.includes("LEFT") ? RotateCcw : RotateCw)
     : maneuver.includes("LEFT") ? CornerUpLeft : maneuver.includes("RIGHT") ? CornerUpRight : ArrowUp;
-  const cover = coverPx ? `${coverPx}px` : "150vmax";
 
   return (
     <div className="relative h-[100dvh] w-full overflow-hidden bg-background">
       <div
         ref={mapEl}
-        className={`absolute left-1/2 top-1/2 z-0 ${twisting ? "" : "transition-transform duration-300 ease-out"}`}
-        style={recording || rotation !== 0
-          ? { width: cover, height: cover, transform: `translate(-50%, -50%) rotate(${recording ? -heading : rotation}deg)` }
+        className="absolute left-1/2 top-1/2 z-0 transition-transform duration-300 ease-out"
+        style={recording
+          ? { width: "150vmax", height: "150vmax", transform: `translate(-50%, -50%) rotate(${-heading}deg)` }
           : { width: "100%", height: "100%", transform: "translate(-50%, -50%)" }}
       />
 
       {/* Top bar */}
       <header className="absolute left-3 right-3 top-3 z-10 flex items-center justify-between gap-2">
         <span className="rounded-lg bg-card/90 px-3 py-1.5 font-display text-2xl font-extrabold uppercase text-primary shadow-panel backdrop-blur">Rota Moto</span>
-        {!recording && rotation !== 0 && (
-          <Button variant="secondary" size="icon" aria-label="Voltar o mapa para o norte" title="Voltar ao norte" onClick={() => setRotation(0)}>
-            <Compass />
-          </Button>
-        )}
       </header>
 
       {(guidance || arrived) && (
