@@ -4,9 +4,10 @@ import { maptilerKey, maptilerTiles, searchPlaces, planRoute, snapPath, reverseG
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { InstallPrompt } from "@/components/InstallPrompt";
-import { ArrowUp, CornerUpLeft, CornerUpRight, Flag, Navigation, RotateCcw, RotateCw } from "lucide-react";
+import { ArrowUp, CornerUpLeft, CornerUpRight, Flag, Navigation, RotateCcw, RotateCw, Volume2, VolumeX } from "lucide-react";
 import { advanceStep, distanceBetween, offRouteFixes, shouldRecalculate, navigationDistance, type NavigationPlan } from "@/lib/navigation";
 import { parseCoords } from "@/lib/coords";
+import { speak, stopSpeaking, unlockVoice, voiceAvailable } from "@/lib/voice";
 import { useKeepAwake } from "@/hooks/use-keep-awake";
 import { useHeading, requestCompassPermission } from "@/hooks/use-heading";
 import {
@@ -153,6 +154,8 @@ export function DeliveryMap({ userId }: { userId: string }) {
   const [clientName, setClientName] = useState("");
   const [savingClient, setSavingClient] = useState(false);
   const [open, setOpen] = useState(true);
+  const [voiceOn, setVoiceOn] = useState(true);
+  const spokenInstruction = useRef("");
 
   // Mantém a tela acesa enquanto o app estiver aberto em primeiro plano.
   useKeepAwake(true);
@@ -164,6 +167,18 @@ export function DeliveryMap({ userId }: { userId: string }) {
     if (!recording || !me || !plan) return;
     setStepIndex((current) => advanceStep(plan.steps, current, me));
   }, [recording, me, plan]);
+
+  // Anuncia a próxima manobra em voz alta quando ela muda (e a chegada).
+  useEffect(() => {
+    if (!recording || !plan || !voiceOn) { spokenInstruction.current = ""; return; }
+    const steps = plan.steps;
+    const phrase = stepIndex >= steps.length
+      ? "Você chegou ao destino"
+      : (steps[stepIndex + 1] ?? steps[stepIndex])?.instruction;
+    if (!phrase || spokenInstruction.current === phrase) return;
+    spokenInstruction.current = phrase;
+    speak(phrase);
+  }, [recording, plan, stepIndex, voiceOn]);
 
   useEffect(() => {
     if (!recording || !me || !plan) return;
@@ -196,6 +211,7 @@ export function DeliveryMap({ userId }: { userId: string }) {
   useEffect(() => () => {
     navigationSession.current++;
     if (watchId.current !== null) navigator.geolocation.clearWatch(watchId.current);
+    stopSpeaking();
   }, []);
 
   // Map init (Leaflet + tiles do MapTiler)
@@ -484,6 +500,7 @@ export function DeliveryMap({ userId }: { userId: string }) {
 
   async function start() {
     if (!ready || busy || recording) return;
+    if (voiceOn) unlockVoice();
     void requestCompassPermission();
     if (!navigator.geolocation) { toast.error("Seu aparelho não tem GPS disponível."); return; }
     setBusy(true);
@@ -507,6 +524,7 @@ export function DeliveryMap({ userId }: { userId: string }) {
   async function finish() {
     navigationSession.current++;
     setRecalculating(false);
+    stopSpeaking();
     if (watchId.current !== null) navigator.geolocation.clearWatch(watchId.current);
     watchId.current = null;
     setRecording(false);
@@ -597,6 +615,11 @@ export function DeliveryMap({ userId }: { userId: string }) {
             <p className="text-sm font-semibold text-primary">{recalculating ? "Recalculando caminho…" : arrived ? "Destino alcançado" : distanceToTurn !== null ? `${nextStep ? "Em" : "Destino em"} aproximadamente ${navigationDistance(distanceToTurn)}` : "Saída"}</p>
             <p className="text-base font-bold leading-tight">{arrived ? "Fim do caminho planejado" : guidance?.instruction}</p>
           </div>
+          {recording && voiceAvailable() && (
+            <Button variant="ghost" size="icon" aria-label={voiceOn ? "Desligar voz" : "Ligar voz"} title={voiceOn ? "Desligar voz" : "Ligar voz"} onClick={() => setVoiceOn((v) => !v)}>
+              {voiceOn ? <Volume2 /> : <VolumeX />}
+            </Button>
+          )}
           <Button variant="secondary" size="icon" aria-label="Centralizar na minha localização" title="Minha localização" onClick={() => { if (me) { map.current?.panTo(me); map.current?.setZoom(18); } }}><Navigation /></Button>
         </aside>
       )}
