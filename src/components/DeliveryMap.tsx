@@ -4,7 +4,7 @@ import { maptilerKey, maptilerTiles, searchPlaces, planRoute, snapPath, reverseG
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { InstallPrompt } from "@/components/InstallPrompt";
-import { ArrowUp, CornerUpLeft, CornerUpRight, Flag, Navigation, RotateCcw, RotateCw, Volume2, VolumeX } from "lucide-react";
+import { ArrowUp, Compass, CornerUpLeft, CornerUpRight, Flag, Navigation, RotateCcw, RotateCw, Volume2, VolumeX } from "lucide-react";
 import { advanceStep, distanceBetween, offRouteFixes, shouldRecalculate, navigationDistance, type NavigationPlan } from "@/lib/navigation";
 import { parseCoords } from "@/lib/coords";
 import { speak, stopSpeaking, unlockVoice, voiceAvailable } from "@/lib/voice";
@@ -43,6 +43,7 @@ interface LeafletMap {
   panTo(center: LatLng): void;
   setZoom(zoom: number): void;
   fitBounds(bounds: LeafletBounds, options?: { padding?: [number, number] }): void;
+  invalidateSize(): void;
   on(event: "click", handler: LeafletClick): void;
   off(event: "click", handler: LeafletClick): void;
 }
@@ -127,6 +128,7 @@ export function DeliveryMap({ userId }: { userId: string }) {
   const liveLine = useRef<LeafletPolyline | null>(null);
   const snapLine = useRef<LeafletPolyline | null>(null);
   const watchId = useRef<number | null>(null);
+  const homeWatch = useRef<number | null>(null);
   const plannedPath = useRef<LatLng[]>([]);
   const remainingStops = useRef<Stop[]>([]);
   const deviation = useRef(0);
@@ -157,6 +159,9 @@ export function DeliveryMap({ userId }: { userId: string }) {
   const [open, setOpen] = useState(true);
   const [voiceOn, setVoiceOn] = useState(true);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [rotation, setRotation] = useState(0);
+  const [twisting, setTwisting] = useState(false);
+  const rotationRef = useRef(0);
   const spokenInstruction = useRef("");
 
   // Mantém a tela acesa enquanto o app estiver aberto em primeiro plano.
@@ -213,6 +218,7 @@ export function DeliveryMap({ userId }: { userId: string }) {
   useEffect(() => () => {
     navigationSession.current++;
     if (watchId.current !== null) navigator.geolocation.clearWatch(watchId.current);
+    if (homeWatch.current !== null) navigator.geolocation.clearWatch(homeWatch.current);
     stopSpeaking();
   }, []);
 
@@ -241,6 +247,71 @@ export function DeliveryMap({ userId }: { userId: string }) {
     return () => { cancelled = true; };
   }, []);
 
+  // Ao iniciar/parar o trajeto o contêiner do mapa sai de "tela cheia" para
+  // "150vmax" (para cobrir os cantos quando o mapa gira com a bússola). O Leaflet
+  // calcula o tamanho só na criação e em `resize` da janela — por isso, ao iniciar
+  // a rota, os tiles ficavam faltando e só voltavam ao girar o celular. O
+  // ResizeObserver avisa o Leaflet sempre que o contêiner muda de tamanho.
+  useEffect(() => {
+    if (!ready || !mapEl.current || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => map.current?.invalidateSize());
+    observer.observe(mapEl.current);
+    return () => observer.disconnect();
+  }, [ready]);
+
+  // Guarda o giro atual para o gesto começar sempre do valor certo.
+  useEffect(() => { rotationRef.current = rotation; }, [rotation]);
+
+  // Gira o mapa com dois dedos (360°), como no Google Maps. O Leaflet não tem
+  // rotação nativa, então giramos o contêiner por CSS — como já é feito no modo
+  // rota. O gesto roda na fase de captura e interrompe a propagação do toque,
+  // senão o Leaflet entenderia os dois dedos como zoom por pinça e arrasto.
+  useEffect(() => {
+    const el = mapEl.current;
+    if (!el || !ready || recording) return;
+
+    let startAngle = 0;
+    let startRotation = 0;
+    let active = false;
+
+    const angleOf = (touches: TouchList) => {
+      const a = touches[0];
+      const b = touches[1];
+      return (Math.atan2(b.clientY - a.clientY, b.clientX - a.clientX) * 180) / Math.PI;
+    };
+    const toShortest = (deg: number) => ((deg + 540) % 360) - 180;
+
+    const onStart = (event: TouchEvent) => {
+      if (event.touches.length !== 2) return;
+      active = true;
+      startAngle = angleOf(event.touches);
+      startRotation = rotationRef.current;
+      setTwisting(true);
+    };
+    const onMove = (event: TouchEvent) => {
+      if (!active || event.touches.length !== 2) return;
+      event.stopPropagation();
+      event.preventDefault();
+      setRotation(toShortest(startRotation + angleOf(event.touches) - startAngle));
+    };
+    const onEnd = (event: TouchEvent) => {
+      if (event.touches.length >= 2) return;
+      active = false;
+      setTwisting(false);
+    };
+
+    el.addEventListener("touchstart", onStart, { capture: true, passive: true });
+    el.addEventListener("touchmove", onMove, { capture: true, passive: false });
+    el.addEventListener("touchend", onEnd, { capture: true, passive: true });
+    el.addEventListener("touchcancel", onEnd, { capture: true, passive: true });
+    return () => {
+      el.removeEventListener("touchstart", onStart, { capture: true });
+      el.removeEventListener("touchmove", onMove, { capture: true });
+      el.removeEventListener("touchend", onEnd, { capture: true });
+      el.removeEventListener("touchcancel", onEnd, { capture: true });
+    };
+  }, [ready, recording]);
+
   useEffect(() => {
     if (!ready || !map.current || !L) return;
     const instance = map.current;
@@ -264,19 +335,28 @@ export function DeliveryMap({ userId }: { userId: string }) {
     return () => instance.off("click", handleClick);
   }, [ready, recording, busy, L]);
 
-  // Locate me (one-shot) for search bias and centering
+  // Acompanha a posição em tempo real na tela inicial (fora da gravação): o
+  // ponto azul anda junto conforme o motoboy se move. Durante a rota quem
+  // comanda o GPS é o watch da gravação (startWatch), então aqui pausamos.
   useEffect(() => {
-    if (!ready || !navigator.geolocation) return;
-    navigator.geolocation.getCurrentPosition(
+    if (!ready || recording || !navigator.geolocation) return;
+    let centered = false;
+    let warned = false;
+    homeWatch.current = navigator.geolocation.watchPosition(
       (p) => {
+        if (p.coords.accuracy > 35) return; // evita pulos por GPS impreciso
         const pos = { lat: p.coords.latitude, lng: p.coords.longitude };
         setMe(pos);
-        map.current?.panTo(pos);
+        if (!centered) { centered = true; map.current?.panTo(pos); }
       },
-      () => toast("Ative a localização para gravar seu trajeto."),
-      { enableHighAccuracy: true, timeout: 10000 },
+      () => { if (!warned) { warned = true; toast("Ative a localização para ver você no mapa."); } },
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 },
     );
-  }, [ready]);
+    return () => {
+      if (homeWatch.current !== null) navigator.geolocation.clearWatch(homeWatch.current);
+      homeWatch.current = null;
+    };
+  }, [ready, recording]);
 
   // My position marker
   useEffect(() => {
@@ -606,15 +686,20 @@ export function DeliveryMap({ userId }: { userId: string }) {
     <div className="relative h-[100dvh] w-full overflow-hidden bg-background">
       <div
         ref={mapEl}
-        className="absolute left-1/2 top-1/2 z-0 transition-transform duration-300 ease-out"
-        style={recording
-          ? { width: "150vmax", height: "150vmax", transform: `translate(-50%, -50%) rotate(${-heading}deg)` }
+        className={`absolute left-1/2 top-1/2 z-0 ${twisting ? "" : "transition-transform duration-300 ease-out"}`}
+        style={recording || rotation !== 0
+          ? { width: "150vmax", height: "150vmax", transform: `translate(-50%, -50%) rotate(${recording ? -heading : rotation}deg)` }
           : { width: "100%", height: "100%", transform: "translate(-50%, -50%)" }}
       />
 
       {/* Top bar */}
       <header className="absolute left-3 right-3 top-3 z-10 flex items-center justify-between gap-2">
         <span className="rounded-lg bg-card/90 px-3 py-1.5 font-display text-2xl font-extrabold uppercase text-primary shadow-panel backdrop-blur">Rota Moto</span>
+        {!recording && rotation !== 0 && (
+          <Button variant="secondary" size="icon" aria-label="Voltar o mapa para o norte" title="Voltar ao norte" onClick={() => setRotation(0)}>
+            <Compass />
+          </Button>
+        )}
       </header>
 
       {(guidance || arrived) && (
