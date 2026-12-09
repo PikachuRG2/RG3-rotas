@@ -119,6 +119,20 @@ function haversine(a: LatLng, b: LatLng) {
 const pathLength = (p: LatLng[]) => p.reduce((s, c, i) => { const previous = p[i - 1]; return previous ? s + haversine(previous, c) : s; }, 0);
 const km = (m: number) => `${(m / 1000).toFixed(1)} km`;
 
+// Tamanho (px) do quadrado em que o mapa vira para cobrir os cantos da tela em
+// qualquer rotação, mas SEM passar do limite de textura dos celulares: no
+// Chrome/Android a camada composta não pode passar de 4096 px por lado em
+// pixels físicos, senão o navegador pinta o mapa inteiro de preto. Usamos a
+// diagonal da tela (o mínimo que cobre em qualquer ângulo) e travamos em
+// 4096 / devicePixelRatio.
+function coverSizePx(): number {
+  if (typeof window === "undefined") return 0;
+  const dpr = window.devicePixelRatio || 1;
+  const need = Math.hypot(window.innerWidth, window.innerHeight);
+  const cap = Math.floor(4096 / dpr) - 1;
+  return Math.max(320, Math.min(need, cap));
+}
+
 export function DeliveryMap({ userId }: { userId: string }) {
   const mapEl = useRef<HTMLDivElement>(null);
   const map = useRef<LeafletMap | null>(null);
@@ -161,6 +175,7 @@ export function DeliveryMap({ userId }: { userId: string }) {
   const [isAdmin, setIsAdmin] = useState(false);
   const [rotation, setRotation] = useState(0);
   const [twisting, setTwisting] = useState(false);
+  const [coverPx, setCoverPx] = useState(coverSizePx);
   const rotationRef = useRef(0);
   const spokenInstruction = useRef("");
 
@@ -247,10 +262,10 @@ export function DeliveryMap({ userId }: { userId: string }) {
     return () => { cancelled = true; };
   }, []);
 
-  // Ao iniciar/parar o trajeto o contêiner do mapa sai de "tela cheia" para
-  // "150vmax" (para cobrir os cantos quando o mapa gira com a bússola). O Leaflet
-  // calcula o tamanho só na criação e em `resize` da janela — por isso, ao iniciar
-  // a rota, os tiles ficavam faltando e só voltavam ao girar o celular. O
+  // Ao iniciar/parar o trajeto (ou girar com os dedos) o contêiner do mapa sai
+  // de "tela cheia" para um quadrado maior, que cobre os cantos quando o mapa
+  // gira. O Leaflet calcula o tamanho só na criação e em `resize` da janela —
+  // por isso os tiles ficavam faltando e só voltavam ao girar o celular. O
   // ResizeObserver avisa o Leaflet sempre que o contêiner muda de tamanho.
   useEffect(() => {
     if (!ready || !mapEl.current || typeof ResizeObserver === "undefined") return;
@@ -258,6 +273,19 @@ export function DeliveryMap({ userId }: { userId: string }) {
     observer.observe(mapEl.current);
     return () => observer.disconnect();
   }, [ready]);
+
+  // Recalcula o quadrado que cobre a tela (ver coverSizePx) quando a janela muda
+  // de tamanho ou de orientação.
+  useEffect(() => {
+    const update = () => setCoverPx(coverSizePx());
+    update();
+    window.addEventListener("resize", update);
+    window.addEventListener("orientationchange", update);
+    return () => {
+      window.removeEventListener("resize", update);
+      window.removeEventListener("orientationchange", update);
+    };
+  }, []);
 
   // Guarda o giro atual para o gesto começar sempre do valor certo.
   useEffect(() => { rotationRef.current = rotation; }, [rotation]);
@@ -681,6 +709,7 @@ export function DeliveryMap({ userId }: { userId: string }) {
   const maneuver = guidance?.maneuver ?? "";
   const DirectionIcon = arrived ? Flag : maneuver.includes("U_TURN") ? (maneuver.includes("LEFT") ? RotateCcw : RotateCw)
     : maneuver.includes("LEFT") ? CornerUpLeft : maneuver.includes("RIGHT") ? CornerUpRight : ArrowUp;
+  const cover = coverPx ? `${coverPx}px` : "150vmax";
 
   return (
     <div className="relative h-[100dvh] w-full overflow-hidden bg-background">
@@ -688,7 +717,7 @@ export function DeliveryMap({ userId }: { userId: string }) {
         ref={mapEl}
         className={`absolute left-1/2 top-1/2 z-0 ${twisting ? "" : "transition-transform duration-300 ease-out"}`}
         style={recording || rotation !== 0
-          ? { width: "150vmax", height: "150vmax", transform: `translate(-50%, -50%) rotate(${recording ? -heading : rotation}deg)` }
+          ? { width: cover, height: cover, transform: `translate(-50%, -50%) rotate(${recording ? -heading : rotation}deg)` }
           : { width: "100%", height: "100%", transform: "translate(-50%, -50%)" }}
       />
 
