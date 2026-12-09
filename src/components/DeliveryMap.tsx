@@ -15,6 +15,7 @@ import {
   deleteClient as deleteClientInCloud,
   deleteRoute as deleteRouteInCloud,
   loadClients as loadClientsInCloud,
+  loadIsAdmin,
   loadRoutes as loadRoutesInCloud,
   saveClient as saveClientInCloud,
   saveRoute as saveRouteInCloud,
@@ -155,6 +156,7 @@ export function DeliveryMap({ userId }: { userId: string }) {
   const [savingClient, setSavingClient] = useState(false);
   const [open, setOpen] = useState(true);
   const [voiceOn, setVoiceOn] = useState(true);
+  const [isAdmin, setIsAdmin] = useState(false);
   const spokenInstruction = useRef("");
 
   // Mantém a tela acesa enquanto o app estiver aberto em primeiro plano.
@@ -330,6 +332,13 @@ export function DeliveryMap({ userId }: { userId: string }) {
   useEffect(() => {
     if (recording && startedAt) localStorage.setItem(REC_KEY, JSON.stringify({ raw, stops, startedAt }));
   }, [recording, raw, stops, startedAt]);
+
+  // Só o administrador pode apagar endereços — os demais apenas veem.
+  useEffect(() => {
+    let cancelled = false;
+    void loadIsAdmin().then((admin) => { if (!cancelled) setIsAdmin(admin); });
+    return () => { cancelled = true; };
+  }, [userId]);
 
   // Sincroniza com a nuvem: carrega o que já está na conta e envia o que só
   // existe no aparelho (migração dos endereços salvos antes de haver banco).
@@ -684,7 +693,9 @@ export function DeliveryMap({ userId }: { userId: string }) {
                           <div className="truncate font-semibold">{c.name}</div>
                           <div className="truncate text-xs text-muted-foreground">{c.address || `${c.lat.toFixed(5)}, ${c.lng.toFixed(5)}`}</div>
                         </button>
-                        <button onClick={() => deleteClient(c.id)} className="text-muted-foreground hover:text-destructive" aria-label={`Apagar ${c.name}`}>✕</button>
+                        {isAdmin && (
+                          <button onClick={() => deleteClient(c.id)} className="text-muted-foreground hover:text-destructive" aria-label={`Apagar ${c.name}`}>✕</button>
+                        )}
                       </li>
                     ))}
                     {!clients.length && <li className="py-2 text-center text-sm text-muted-foreground">Nenhum cliente salvo ainda.</li>}

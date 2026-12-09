@@ -1,7 +1,7 @@
 import { createClient, type SupabaseClient, type User } from "@supabase/supabase-js";
 
 export type LatLng = { lat: number; lng: number };
-export type Client = { id: string; name: string; street: string; address: string; lat: number; lng: number };
+export type Client = { id: string; name: string; street: string; address: string; lat: number; lng: number; user_id?: string };
 export type Stop = { id: string; name: string; address: string; lat: number; lng: number };
 export type SavedRoute = {
   id: string;
@@ -20,8 +20,9 @@ function env(key: string): string | undefined {
 }
 
 // Projeto Supabase do app. A chave "anon" é pública por natureza (vai no site),
-// então pode ficar embutida. A proteção vem do login + RLS no banco: cada conta
-// só enxerga e altera os próprios clientes e rotas. As variáveis
+// então pode ficar embutida. A proteção vem do login + RLS no banco: as rotas são
+// privadas de cada conta; os endereços (clientes) são compartilhados para leitura
+// — todo mundo logado vê todos — e só o administrador pode apagar. As variáveis
 // VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY, quando definidas, têm prioridade.
 const SUPABASE_URL = env("VITE_SUPABASE_URL") || "https://aiznyvuppxetsdgqmdyc.supabase.co";
 const SUPABASE_ANON_KEY =
@@ -76,10 +77,17 @@ export const auth = {
   },
 };
 
+/** Diz se o usuário logado é o administrador (único que pode apagar endereços). */
+export async function loadIsAdmin(): Promise<boolean> {
+  const { data, error } = await supabase().from("user_roles").select("role").eq("role", "admin");
+  if (error) return false;
+  return (data ?? []).length > 0;
+}
+
 export async function loadClients(): Promise<Client[]> {
   const { data, error } = await supabase()
     .from("clients")
-    .select("id,name,street,address,lat,lng")
+    .select("id,name,street,address,lat,lng,user_id")
     .order("created_at", { ascending: false });
   if (error) throw new Error("Não consegui carregar seus clientes.");
   return (data ?? []) as Client[];
